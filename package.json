@@ -1,0 +1,38 @@
+{
+  "name": "web-ai-relay",
+  "version": "0.1.0",
+  "description": "Cross-platform-ready Web AI relay toolkit and templated Agent Skill suite built on top of YosefHayim/ai-browser-bridge (v1: macOS + Web Gemini).",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "web-ai-relay": "./bin/web-ai-relay"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yangjiyu115/web-ai-relay.git"
+  },
+  "keywords": [
+    "gemini",
+    "ai-browser-bridge",
+    "web-ai",
+    "relay",
+    "agent-skill",
+    "cdp",
+    "playwright",
+    "macos"
+  ],
+  "dependencies": {
+    "ai-browser-bridge": "0.10.0",
+    "playwright-core": "1.65.0"
+  },
+  "scripts": {
+    "test": "node tests/run-all.mjs",
+    "lint:pii": "node scripts/lint-pii.mjs",
+    "probe": "node diagnostics/gemini-dom-probe.mjs",
+    "apply-patches": "node scripts/apply-patches.mjs",
+    "install:mac": "node scripts/install.mjs"
+  }
+}

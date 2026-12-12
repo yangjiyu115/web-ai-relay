@@ -1,0 +1,465 @@
+--- a/dist/reply-listener-BUDa3EYt.mjs
++++ b/dist/reply-listener-BUDa3EYt.mjs
+@@ -391,7 +391,92 @@
+ 		this.bridgePages.set(site, page);
+ 		this.lastPage = page;
+ 		return new PlaywrightTab(page);
++	}
++	// A reloaded hold has no lastPage. Reuse the sole open Gemini app
++	// rather than creating a new conversation by losing that reference.
++	async findOrOpenGeminiPage() {
++		const prefix = "https://gemini.google.com/";
++		if (this.lastPage && !this.lastPage.isClosed() && this.lastPage.url().startsWith(prefix)) {
++			return new PlaywrightTab(this.lastPage);
++		}
++		const pages = this.signedInProfile.pages().filter(page => !page.isClosed() && /^https:\/\/gemini\.google\.com\/app(?:[/?#]|$)/.test(page.url()));
++		if (pages.length === 1) {
++			this.lastPage = pages[0];
++			return new PlaywrightTab(pages[0]);
++		}
++		// Prefer the selected tab without activating the Chrome window.
++		const visible = [];
++		for (const page of pages) {
++			if (await page.evaluate(() => document.visibilityState === "visible")) visible.push(page);
++		}
++		if (visible.length === 1) {
++			this.lastPage = visible[0];
++			return new PlaywrightTab(visible[0]);
++		}
++		const home = this.signedInProfile.pages().find(page => page.url() === prefix || page.url().startsWith(prefix + "?"));
++		if (home) {
++			this.lastPage = home;
++			return new PlaywrightTab(home);
++		}
++		return await this.openPage(prefix);
+ 	}
++	// Gemini new asks start in a genuinely blank, hydrated SPA tab. Never
++	// overwrite an existing draft or close a user-owned tab.
++	async openGeminiFreshPage() {
++		const isGemini = page => {try {const u=new URL(page.url());return u.origin==="https://gemini.google.com" && (u.pathname==="/app" || u.pathname.startsWith("/app/"));} catch {return false;}};
++		const inspect = async page => await page.evaluate(() => {
++			const visible = e => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0;
++			const blocked = location.hostname!=="gemini.google.com" || location.pathname.includes("/sorry/") || !!document.querySelector("iframe[src*=recaptcha], iframe[title*=reCAPTCHA]") || /验证您是真人|验证你是真人|unusual traffic|verify you are human/i.test(document.body?.innerText??"") || [...document.querySelectorAll("[role=dialog], [aria-modal=true]")].some(visible) || [...document.querySelectorAll("button,a")].some(e=>visible(e)&&/^(登录|登入|sign in|log in)$/i.test((e.getAttribute("aria-label")||e.innerText||"").trim()));
++			const editor=document.querySelector("div.ql-editor[contenteditable=true]");
++			const ready=document.readyState==="complete" && !!editor && visible(editor) && !!document.querySelector("a[aria-label=\"New chat\"], a[aria-label=\"发起新对话\"]");
++			const draft=!!editor?.innerText?.trim();
++			const generating=[...document.querySelectorAll("button[aria-label=\"Stop response\"],button[aria-label*=\"停止\"],.send-button.stop button")].some(visible);
++			const blank=location.pathname==="/app" && document.querySelectorAll("user-query, .query-text, .user-query, model-response, message-content, .model-response-text, .response-content").length===0;
++			return {blocked,ready,draft,generating,blank};
++		});
++		let page, existingConversation;
++		for (const candidate of this.signedInProfile.pages()) {
++			if (candidate.isClosed() || !isGemini(candidate)) continue;
++			const state=await inspect(candidate);
++			if(state.blocked) throw new Error("Gemini login/verification/permission state requires human attention; no prompt sent.");
++			if(!state.ready || state.draft || state.generating) continue;
++			if(state.blank) {page=candidate;break;}
++			if(!existingConversation) existingConversation=candidate;
++		}
++		let lastActivity=Date.now();
++		const pending=new Set();
++		const isInitRequest=r=>{try {const u=new URL(r.url());return u.hostname==="gemini.google.com" && u.pathname.includes("/BardChatUi/data/");}catch{return false;}};
++		const start=r=>{if(isInitRequest(r)){pending.add(r);lastActivity=Date.now();}};
++		const finish=r=>{if(pending.delete(r))lastActivity=Date.now();};
++		const navigate=f=>{if(f===page.mainFrame())lastActivity=Date.now();};
++		if(!page) page=existingConversation;
++		const fresh=page==null;
++		if(fresh) page=await this.signedInProfile.newPage();
++		page.on("request",start);page.on("requestfinished",finish);page.on("requestfailed",finish);page.on("framenavigated",navigate);
++		try {
++			this.lastPage=page;
++			if(fresh) await page.goto("https://gemini.google.com/app",{waitUntil:"domcontentloaded"});
++			else if(!(await inspect(page)).blank) {
++				const tab=new PlaywrightTab(page);
++				if(!await tab.clickFirst(["a[aria-label=\"New chat\"][href=\"/app\"]", "a[aria-label=\"发起新对话\"][href=\"/app\"]"])) throw new Error("Gemini New chat control unavailable; no prompt sent.");
++				lastActivity=Date.now();
++			}
++			const deadline=Date.now()+15000;
++			let readySince=0;
++			while(Date.now()<deadline) {
++				const state=await inspect(page);
++				if(state.blocked) throw new Error("Gemini login/verification/permission state requires human attention; no prompt sent.");
++				if(state.ready && state.blank && !state.draft && !state.generating && pending.size===0 && Date.now()-lastActivity>=1000) {
++					if(!readySince)readySince=Date.now();
++					if(Date.now()-readySince>=500)return new PlaywrightTab(page);
++				} else readySince=0;
++				await setTimeout(100);
++			}
++			throw new Error("Gemini blank SPA did not become ready; no prompt sent.");
++		} finally {
++			page.off("request",start);page.off("requestfinished",finish);page.off("requestfailed",finish);page.off("framenavigated",navigate);
++		}
++	}
+ 	async openSeparatePage(url) {
+ 		const page = await this.signedInProfile.newPage();
+ 		await page.goto(url, { waitUntil: "domcontentloaded" });
+@@ -8564,12 +8649,45 @@
+ 		sidebarSelector: "a[href*=\"/app/\"]"
+ 	},
+ 	composer: {
+-		fillSelectors: ["[aria-label=\"Enter a prompt for Gemini\"]", "div.ql-editor"],
+-		sendSelectors: ["button[aria-label=\"Send message\"]", "button[aria-label*=\"Send\" i]"],
+-		stopSelectors: ["button[aria-label=\"Stop response\"]"]
++		fillSelectors: ["[aria-label=\"Enter a prompt for Gemini\"]", "div.ql-editor", "[aria-label=\"为 Gemini 输入提示\"]"],
++		sendSelectors: ["button[aria-label=\"Send message\"]", "button[aria-label*=\"Send\" i]", "button[aria-label=\"发送\"]"],
++		// Gemini renders its send control after the editor input event. Wait for the
++		// observed composer-local control, then press Enter exactly once in the
++		// filled editor. Never click and never retry an uncertain submission.
++		sendPrompt: async function sendGeminiPrompt(page, prompt) {
++			const fillSelectors = ["[aria-label=\"Enter a prompt for Gemini\"]", "[aria-label=\"为 Gemini 输入提示\"]", "div.ql-editor"];
++			const readySelector = "gem-icon-button.send-button.has-input button:not([disabled]):not([aria-disabled=\"true\"])";
++			const checkReady = async () => await page.evaluate((selector) => {
++				const visible = (element) => element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().height > 0;
++				if (location.hostname !== "gemini.google.com" || location.pathname.includes("/sorry/") || document.querySelector("iframe[src*=recaptcha], iframe[title*=reCAPTCHA]") || /验证您是真人|验证你是真人|unusual traffic|verify you are human/i.test(document.body?.innerText ?? "") || [...document.querySelectorAll("[role=dialog], [aria-modal=true]")].some(visible) || [...document.querySelectorAll("button, a")].some(element => visible(element) && /^(登录|登入|sign in|log in)$/i.test((element.getAttribute("aria-label") || element.innerText || "").trim()))) return "blocked";
++				const candidates = [...document.querySelectorAll(selector)].filter(visible);
++				if (candidates.length !== 1) return "waiting";
++				const button = candidates[0];
++				const rect = button.getBoundingClientRect();
++				return button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)) ? "ready" : "waiting";
++			}, readySelector);
++			if (await checkReady() === "blocked") throw new Error("Gemini sign-in or verification/permission state requires human attention; no prompt sent.");
++			if (await page.fill(fillSelectors, prompt) === false) throw new Error("Gemini composer was not found.");
++			const deadline = Date.now() + 5000;
++			let readySince = 0;
++			while (Date.now() < deadline) {
++				const state = await checkReady();
++				if (state === "blocked") throw new Error("Gemini sign-in or verification/permission state requires human attention; no prompt sent.");
++				if (state === "ready") {
++					if (readySince === 0) readySince = Date.now();
++					if (Date.now() - readySince >= 200) {
++						await page.pressEnter();
++						return;
++					}
++				} else readySince = 0;
++				await setTimeout(100);
++			}
++			throw new Error("Gemini send button did not become ready within 5000ms; no submission attempted.");
++		},
++		stopSelectors: ["button[aria-label=\"Stop response\"]", "button[aria-label*=\"停止\"]", ".send-button.stop button"]
+ 	},
+ 	signIn: {
+-		readySelector: "[aria-label=\"Enter a prompt for Gemini\"]",
++		readySelector: "[aria-label=\"Enter a prompt for Gemini\"], [aria-label=\"为 Gemini 输入提示\"]",
+ 		signedOutSelector: "button:has-text(\"Sign in\")",
+ 		waitMilliseconds: 4e3
+ 	},
+@@ -8634,7 +8752,7 @@
+ 				return document.querySelector("[role='menuitemcheckbox']") != null;
+ 			},
+ 			clickMenu: function clickGeminiTools() {
+-				const button = document.querySelector("[aria-label=\"Upload and tools\"]");
++				const button = document.querySelector("[aria-label=\"Upload and tools\"], [aria-label=\"Upload & tools\"], [aria-label=\"上传和工具\"]");
+ 				if (button instanceof HTMLElement == false) return false;
+ 				button.click();
+ 				return true;
+@@ -9386,7 +9504,7 @@
+ // src/providers/sites/site-capabilities.ts
+ function canSiteUseAskFlag(id, flag) {
+ 	if (flag == "model") return id != "deepseek";
+-	if (flag == "reasoning") return id == "chatgpt" || id == "claude";
++	if (flag == "reasoning") return id == "chatgpt" || id == "claude" || id == "gemini";
+ 	if (flag == "stop") return true;
+ 	if (flag == "mode") return id == "arena";
+ 	return canSiteUseTool(id, flag);
+@@ -9534,6 +9652,219 @@
+ 	if (id == "gemini") await gemini.prepareFileField(page);
+ 	await attachComposerFile(page, filePaths, openNamedSite(id).label);
+ 	if (id == "gemini") await gemini.finishFileField(page);
++}
++// Gemini mode picker is the source of the reported model and thinking level.
++const geminiModeButtons = [
++	'[data-test-id="bard-mode-menu-button"]',
++	'button[aria-label^="Open mode picker"]',
++	'button[aria-label*="模式选择器"]'
++];
++const geminiModelAliases = new Map([
++	["auto", "Auto"], ["hydrogen", "Hydrogen"], ["4 hydrogen", "Hydrogen"], ["everyday help", "Hydrogen"],
++	["neon", "Neon"], ["4 neon", "Neon"], ["deeper analysis", "Neon"],
++	["carbon", "Carbon"], ["4 carbon", "Carbon"], ["code & complex work", "Carbon"], ["code", "Carbon"]
++]);
++const geminiLevelAliases = new Map([
++	["low", "Low"], ["低", "Low"], ["medium", "Medium"], ["中", "Medium"], ["high", "High"], ["高", "High"]
++]);
++function requestedGeminiChoice(value, aliases, error) {
++	if (value == null) return;
++	const choice = aliases.get(value.trim().toLowerCase());
++	if (!choice) throw new Error(error + " No prompt sent.");
++	return choice;
++}
++function normalizeGeminiMode(text) {
++	const match = text.trim().match(/(?:^|[\s,，:：])(?:4\s+)?(Auto|Hydrogen|Neon|Carbon|自动)(?:\s*(Low|Medium|High|低|中|高))?\s*$/i);
++	if (!match) return null;
++	const model = match[1] === "自动" ? "Auto" : geminiModelAliases.get(match[1].toLowerCase());
++	if (model === "Auto") return match[2] ? null : "Auto";
++	return model + " " + (match[2] ? geminiLevelAliases.get(match[2].toLowerCase()) : "Low");
++}
++async function readGeminiMode(page) {
++	const button = await page.evaluate(selectors => {
++		const visible = e => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0;
++		if (location.hostname !== "gemini.google.com" || location.pathname.includes("/sorry/") ||
++			document.querySelector('iframe[src*=recaptcha], iframe[title*=reCAPTCHA]') ||
++			/验证您是真人|验证你是真人|unusual traffic|verify you are human/i.test(document.body?.innerText ?? "") ||
++			[...document.querySelectorAll('[role=dialog], [aria-modal=true]')].some(visible) ||
++			[...document.querySelectorAll("button, a")].some(e => visible(e) && /^(登录|登入|sign in|log in)$/i.test((e.getAttribute("aria-label") || e.innerText || "").trim()))) return { blocked: true };
++		for (const selector of selectors) {
++			const buttons = [...document.querySelectorAll(selector)].filter(visible);
++			if (buttons.length > 1) return null;
++			if (buttons.length === 1) return { text: buttons[0].innerText, aria: buttons[0].getAttribute("aria-label") ?? "" };
++		}
++		return null;
++	}, geminiModeButtons);
++	if (button?.blocked) throw new Error("Gemini sign-in or verification/permission state requires human attention.");
++	if (!button) return null;
++	const textMode = normalizeGeminiMode(button.text);
++	const ariaMode = normalizeGeminiMode(button.aria);
++	if (textMode && ariaMode && textMode !== ariaMode) return null;
++	return textMode ?? ariaMode;
++}
++async function waitGeminiMode(page, matches, message) {
++	const deadline = Date.now() + 3000;
++	do {
++		const actual = await readGeminiMode(page);
++		if (actual && matches(actual)) return actual;
++		await setTimeout(100);
++	} while (Date.now() < deadline);
++	throw new Error(message);
++}
++const geminiModelRows = 'gem-menu-item[role="menuitemradio"][data-test-id^="bard-mode-option-"]';
++const geminiThinkingEntry = [
++	'gem-menu-item[role="menuitem"][value="thinking_level"]',
++	'gem-menu-item[role="menuitem"]:has(.label:text-is("Thinking level"))',
++	'gem-menu-item[role="menuitem"]:has(.label:text-is("思考等级"))'
++];
++async function clickGeminiMenuChoice(page, selectors) {
++	const deadline = Date.now() + 3000;
++	const visible = selectors.map(selector => selector + ":visible");
++	do {
++		await readGeminiMode(page);
++		for (const selector of visible) {
++			if (await page.count(selector) === 1) return await page.clickFirst([selector]);
++		}
++		await setTimeout(100);
++	} while (Date.now() < deadline);
++	return false;
++}
++async function geminiModeMenuExpanded(page) {
++	return await page.count(geminiModeButtons.map(selector => selector + '[aria-expanded="true"]:visible').join(", ")) > 0;
++}
++const geminiPeriodicPopup = '[data-test-id="bard-mode-desktop-gem-menu"].periodic-compact:visible, .periodic-compact-container:visible';
++async function clickGeminiModeButton(page) {
++	// Click the verified visible button directly, without a pointer hover.
++	return await page.evaluate(selectors => {
++		for (const selector of selectors) {
++			const buttons = [...document.querySelectorAll(selector)].filter(e =>
++				e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0);
++			if (buttons.length > 1) return false;
++			if (buttons.length === 1) {
++				const button = buttons[0];
++				if (!(button instanceof HTMLButtonElement) || button.disabled || button.getAttribute("aria-disabled") === "true") return false;
++				// DOM focus is confined to the tab and lets Escape dismiss its overlay.
++				button.focus({preventScroll: true});
++				button.click();
++				return true;
++			}
++		}
++		return false;
++	}, geminiModeButtons);
++}
++async function focusGeminiModeButton(page) {
++	await page.evaluate(selectors => {
++		for (const selector of selectors) {
++			const button = [...document.querySelectorAll(selector)].find(e =>
++				e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0);
++			if (button instanceof HTMLButtonElement) {
++				button.focus({preventScroll: true});
++				return;
++			}
++		}
++	}, geminiModeButtons);
++}
++async function openGeminiModeMenu(page) {
++	await waitGeminiMode(page, () => true, "Could not read Gemini mode picker. No prompt sent.");
++	// The mode picker can briefly open a separate periodic-table compact view.
++	// Dismiss only that observed layout, then allow one fresh menu attempt.
++	for (let attempt = 0; attempt < 2; attempt++) {
++		if (await page.count(geminiPeriodicPopup) > 0) await closeGeminiModeMenu(page);
++		if (!await geminiModeMenuExpanded(page) && !await clickGeminiModeButton(page)) {
++			throw new Error("Could not open Gemini mode picker. No prompt sent.");
++		}
++		const deadline = Date.now() + 3000;
++		let periodic = false;
++		do {
++			await readGeminiMode(page);
++			if (await page.count(geminiPeriodicPopup) > 0) {
++				periodic = true;
++				break;
++			}
++			if (await geminiModeMenuExpanded(page) && await page.count(geminiModelRows + ":visible") > 0) return;
++			await setTimeout(100);
++		} while (Date.now() < deadline);
++		await closeGeminiModeMenu(page);
++		if (!periodic) throw new Error("Gemini mode menu did not open. No prompt sent.");
++	}
++	throw new Error("Gemini periodic-table popup prevented opening the mode menu; popup closed. No prompt sent.");
++}
++async function closeGeminiModeMenu(page) {
++	const deadline = Date.now() + 3000;
++	let escapes = 0;
++	let closedSince = 0;
++	// A native selection normally closes the overlay. Avoid interrupting
++	// the change while Gemini is replacing its mode button/menu.
++	await setTimeout(500);
++	do {
++		await readGeminiMode(page);
++		const expanded = await geminiModeMenuExpanded(page);
++		const periodic = await page.count(geminiPeriodicPopup) > 0;
++		const rows = await page.count(geminiModelRows + ":visible");
++		if (!expanded && !periodic && rows === 0) {
++			if (!closedSince) closedSince = Date.now();
++			if (Date.now() - closedSince >= 500) return;
++		} else {
++			closedSince = 0;
++			if ((expanded || periodic) && escapes < 2) {
++				if (periodic || rows === 0) await focusGeminiModeButton(page);
++				await page.pressEscape();
++				escapes++;
++				await setTimeout(250);
++			}
++		}
++		await setTimeout(100);
++	} while (Date.now() < deadline);
++	throw new Error("Gemini mode menu did not close. No prompt sent.");
++}
++async function chooseGeminiModel(page, model) {
++	const current = await waitGeminiMode(page, () => true, "Could not read Gemini mode picker. No prompt sent.");
++	if (current.split(" ")[0] === model) return;
++	await openGeminiModeMenu(page);
++	const rows = model === "Auto" ? [
++		geminiModelRows + ':has(.label:text-is("Auto"))',
++		geminiModelRows + ':has(.label:text-is("自动"))'
++	] : [geminiModelRows + ':has(.sublabel:text-is("4 ' + model + '"))'];
++	if (!await clickGeminiMenuChoice(page, rows)) throw new Error("Gemini model " + model + " was unavailable. No prompt sent.");
++	await closeGeminiModeMenu(page);
++	await waitGeminiMode(page, actual => actual.split(" ")[0] === model, "Could not confirm Gemini model " + model + ". No prompt sent.");
++	await setTimeout(500);
++}
++async function openGeminiThinkingMenu(page) {
++	await openGeminiModeMenu(page);
++	if (!await clickGeminiMenuChoice(page, geminiThinkingEntry)) {
++		await closeGeminiModeMenu(page);
++		throw new Error("Gemini Thinking level is unavailable for the current model. No prompt sent.");
++	}
++}
++function geminiThinkingRows(level) {
++	const chinese = { Low: "低", Medium: "中", High: "高" }[level];
++	const row = 'gem-menu-item[role="menuitemradio"]:not([data-test-id^="bard-mode-option-"])';
++	return [row + ':has(.label:text-is("' + level + '"))', row + ':has(.label:text-is("' + chinese + '"))'];
++}
++async function chooseGeminiReasoning(page, level) {
++	const actual = await waitGeminiMode(page, () => true, "Could not read Gemini mode picker. No prompt sent.");
++	if (actual === "Auto") throw new Error("Gemini Auto has no selectable Thinking level. No prompt sent.");
++	const model = actual.split(" ")[0];
++	if (actual === model + " " + level) return;
++	await openGeminiThinkingMenu(page);
++	const rows = geminiThinkingRows(level);
++	if (!await clickGeminiMenuChoice(page, rows)) throw new Error("Gemini Thinking level " + level + " was unavailable. No prompt sent.");
++	await closeGeminiModeMenu(page);
++	await waitGeminiMode(page, mode => mode === model + " " + level, "Could not confirm Gemini Thinking level " + level + ". No prompt sent.");
++	if (level === "Low") {
++		// The Low button has no suffix, so additionally require the selected radio.
++		await openGeminiThinkingMenu(page);
++		const selected = rows.map(row => row + '[aria-checked="true"]:visible').join(", ");
++		const deadline = Date.now() + 3000;
++		while (await page.count(selected) !== 1 && Date.now() < deadline) {
++			await readGeminiMode(page);
++			await setTimeout(100);
++		}
++		const confirmed = await page.count(selected) === 1;
++		await closeGeminiModeMenu(page);
++		if (!confirmed) throw new Error("Gemini Low radio selection was not confirmed. No prompt sent.");
++	}
+ }
+ // src/chat/ask-site.ts
+ async function askSite(askServices, askRequest, target) {
+@@ -9544,7 +9875,14 @@
+ 	const isNewChat = startNew;
+ 	const homeUrl = askServices.provider.homeUrl;
+ 	var page;
+-	if (isNewChat) page = await askServices.browser.openPage(homeUrl);
++	const isGemini = askServices.provider.id === "gemini";
++	const geminiModel = isGemini ? requestedGeminiChoice(target?.model, geminiModelAliases, "Invalid Gemini model. Available models: auto (Auto), hydrogen (4 Hydrogen), neon (4 Neon), carbon (4 Carbon).") : undefined;
++	const geminiReasoning = isGemini ? requestedGeminiChoice(target?.reasoning, geminiLevelAliases, "Invalid Gemini reasoning level. Available levels: low, medium, high (低, 中, 高).") : undefined;
++	if (geminiModel === "Auto" && geminiReasoning) throw new Error("Gemini Auto has no selectable Thinking level. No prompt sent.");
++	const geminiNew = isNewChat && isGemini;
++	if (geminiNew) page = await askServices.browser.openGeminiFreshPage();
++	else if (isNewChat) page = await askServices.browser.openPage(homeUrl);
++	else if (isGemini) page = await askServices.browser.findOrOpenGeminiPage();
+ 	else page = await askServices.browser.findOrOpenPage(homeUrl);
+ 	var conversationId = pickSiteConversationId(askServices.provider.id, askRequest.conversationId);
+ 	if (startNew == false && conversationId == null && target?.query != null) {
+@@ -9552,7 +9890,7 @@
+ 		if (fromUrl != null) conversationId = fromUrl;
+ 		else conversationId = findConversationId(await askServices.provider.listConversations(page), target.query);
+ 	}
+-	await askServices.provider.openConversation(page, conversationId, startNew);
++	if (!geminiNew) await askServices.provider.openConversation(page, conversationId, startNew);
+ 	if (await askServices.provider.isSignedIn(page) == false) throw new Error(`${label} is not signed in. Sign in once in the bridge Chrome.`);
+ 	const pageConversationId = pickSiteConversationId(askServices.provider.id, page.url());
+ 	if (pageConversationId != null) conversationId = pageConversationId;
+@@ -9567,13 +9905,17 @@
+ 		await openMode.call(askServices.provider, page, modeName);
+ 	}
+ 	const requestedModel = target?.model;
+-	if (requestedModel != null && requestedModel.length > 0) {
++	if (isGemini) {
++		if (geminiModel) await chooseGeminiModel(page, geminiModel);
++	} else if (requestedModel != null && requestedModel.length > 0) {
+ 		const chooseModel = askServices.provider.chooseModel;
+ 		if (chooseModel == null) throw new Error(`${label} ask does not take --model.`);
+ 		await chooseModel.call(askServices.provider, page, requestedModel);
+ 	}
+ 	const requestedReasoning = target?.reasoning;
+-	if (requestedReasoning != null && requestedReasoning.length > 0) {
++	if (isGemini) {
++		if (geminiReasoning) await chooseGeminiReasoning(page, geminiReasoning);
++	} else if (requestedReasoning != null && requestedReasoning.length > 0) {
+ 		const chooseReasoning = askServices.provider.chooseReasoning;
+ 		if (chooseReasoning == null) throw new Error(`${label} ask does not take --reasoning.`);
+ 		await chooseReasoning.call(askServices.provider, page, requestedReasoning);
+@@ -9588,18 +9930,24 @@
+ 	const previousReplies = await askServices.provider.getReplies(page);
+ 	let imagesBefore = 0;
+ 	if (target?.tools?.image) imagesBefore = await countLargeImages(page);
++	const modelBefore = isGemini ? await waitGeminiMode(page, mode =>
++		(!geminiModel || mode.split(" ")[0] === geminiModel) &&
++		(!geminiReasoning || mode.endsWith(" " + geminiReasoning)),
++		"Could not confirm Gemini model and Thinking level before sending. No prompt sent.") : undefined;
+ 	await askServices.provider.sendPrompt(page, askRequest.prompt);
+ 	var timeoutMs = 3e5;
+ 	if (askRequest.timeoutMs != null) timeoutMs = askRequest.timeoutMs;
+ 	let reply = "";
+ 	if (target?.tools?.image) reply = await waitForImageReply(page, askServices.provider, previousReplies, imagesBefore, timeoutMs);
+ 	else reply = await askServices.provider.waitForReply(page, previousReplies, timeoutMs, askRequest.listener);
++	const modelAfter = isGemini ? await waitGeminiMode(page, () => true, "Gemini replied, but its mode could not be confirmed afterward. Do not resend.") : undefined;
+ 	const conversationUrl = page.url();
+ 	if (isNewChat) await requirePromptOnPage(askServices.provider, page, askRequest.prompt);
+ 	return {
+ 		provider: askServices.provider.id,
+ 		reply,
+-		conversationUrl
++		conversationUrl,
++		...(isGemini ? { model: modelBefore, modelBefore, modelAfter, modelConfirmed: modelBefore === modelAfter } : {})
+ 	};
+ }
+ function refuseBrowserAskTarget(label, id, target) {
+@@ -10229,6 +10577,10 @@
+ 		};
+ 		const choices = pickOptionalWords(message, "choices");
+ 		if (choices != null) chatReply.choices = choices;
++		if (providerName === "gemini") {
++			for (const key of ["model", "modelBefore", "modelAfter"]) chatReply[key] = pickRequiredString(message, key);
++			chatReply.modelConfirmed = message.modelConfirmed === true;
++		}
+ 		return chatReply;
+ 	}
+ 	throw new Error("Chrome hold sent a reply from an unknown provider.");
