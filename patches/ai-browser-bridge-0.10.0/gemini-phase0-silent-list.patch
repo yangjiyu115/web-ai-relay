@@ -1,0 +1,29 @@
+--- a/dist/reply-listener-BUDa3EYt.mjs
++++ b/dist/reply-listener-BUDa3EYt.mjs
+@@ -419,6 +419,12 @@
+ 			return new PlaywrightTab(home);
+ 		}
+ 		return await this.openPage(prefix);
++	}
++	// Read-only selection must not open, focus, or update lastPage for ask.
++	findOpenGeminiReadPage() {
++		const pages = this.signedInProfile.pages().filter(page => !page.isClosed() && /^https:\/\/gemini\.google\.com\/app(?:[/?#]|$)/.test(page.url()));
++		if (pages.length !== 1) throw new Error(`Gemini read requires exactly one open app tab (found ${pages.length}); no navigation performed.`);
++		return new PlaywrightTab(pages[0]);
+ 	}
+ 	// Gemini new asks start in a genuinely blank, hydrated SPA tab. Never
+ 	// overwrite an existing draft or close a user-owned tab.
+@@ -10169,6 +10175,13 @@
+ 	}
+ 	if (provider.id != "chatgpt" && call.kind == "projects") throw new Error("Projects stays on ChatGPT.");
+ 	if (provider.id != "chatgpt" && call.kind == "desk") throw new Error("ChatGPT desk stays on ChatGPT.");
++	if (provider.id === "gemini" && (call.kind === "conversations" || call.kind === "thread")) {
++		if (call.kind === "thread" && call.readsSavedCopy === true) throw new Error("thread --last, --markdown, and --out stay on ChatGPT.");
++		const page = browser.findOpenGeminiReadPage();
++		if (call.kind === "conversations") return await provider.listConversations(page, call.query);
++		if (call.query != null) await provider.openConversation(page, call.query, false);
++		return await waitForOpenedThread(provider, page);
++	}
+ 	const page = await browser.findOrOpenPage(provider.homeUrl);
+ 	if (call.kind == "conversations") {
+ 		const search = {};

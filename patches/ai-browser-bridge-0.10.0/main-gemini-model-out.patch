@@ -1,0 +1,21 @@
+--- a/dist/main.mjs
++++ b/dist/main.mjs
+@@ -337,7 +337,7 @@
+ 			"  --file <path>         attach a file (repeat for more)",
+ 			"  --allow-secret-file   send a file that looks like a key or credentials file",
+ 			"  --model <name>        pick a model shown on the page (ChatGPT, Arena)",
+-			"  --reasoning <name>    pick a reasoning level shown on the page (ChatGPT, Claude Effort; it stays set on the account, so a later ask without it uses it too)",
++			"  --reasoning <name>    pick a reasoning level shown on the page (ChatGPT, Claude Effort, Gemini Thinking level; it stays set on the account, so a later ask without it uses it too)",
+ 			"  --search, --image, --research   turn on a site tool",
+ 			"  --timeout <ms>        how long to wait for the reply",
+ 			"  --out <file>          save the reply text as it is (line breaks and code fences)",
+@@ -905,6 +905,9 @@
+ 		conversationUrl: reply.conversationUrl
+ 	};
+ 	if (reply.choices != null) savedReply.choices = reply.choices;
++	if (reply.provider === "gemini") {
++		for (const key of ["model", "modelBefore", "modelAfter", "modelConfirmed"]) savedReply[key] = reply[key];
++	}
+ 	console.log(JSON.stringify(savedReply));
+ }
+ function refuseWaitFlagsWithoutDetach(flags) {

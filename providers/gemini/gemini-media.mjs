@@ -1,0 +1,1243 @@
+#!/usr/bin/env node
+// Gemini official media downloader, 3-state timeout checker, 60s idle warmup,
+// and bare-/app sidebar auto-recovery module for web-ai-relay (v1 macOS).
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { homedir } from 'node:os';
+import { randomUUID, createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { parseArgs } from 'node:util';
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(MODULE_DIR, '..', '..');
+const DEFAULT_REGEX = '^https://gemini\\.google\\.com/app(?:[/?#]|$)';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const run = (cmd, args, timeout = 20000) =>
+  execFileSync(cmd, args, { encoding: 'utf8', timeout, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+const exists = async p => {
+  try { await fs.lstat(p); return true; }
+  catch (e) { if (e.code === 'ENOENT') return false; throw e; }
+};
+const live = pid => {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return e.code !== 'ESRCH'; }
+};
+const readJSON = async p => JSON.parse(await fs.readFile(p, 'utf8'));
+const atomicJSON = async (p, v) => {
+  const t = p + '.' + randomUUID() + '.tmp';
+  try {
+    await fs.writeFile(t, JSON.stringify(v) + '\n', { mode: 0o600, flag: 'wx' });
+    await fs.rename(t, p);
+  } finally {
+    await fs.rm(t, { force: true });
+  }
+};
+const err = (code, message) => Object.assign(new Error(message || code), { code });
+const fail = (code, message) => { throw err(code, message); };
+const safeDir = async p => {
+  await fs.mkdir(p, { recursive: true, mode: 0o700 });
+  const s = await fs.lstat(p);
+  if (!s.isDirectory() || s.isSymbolicLink() || (s.mode & 0o077)) {
+    fail('UNSAFE_DIRECTORY', 'Directory must be private (0700): ' + p);
+  }
+  return p;
+};
+const month = () => {
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+};
+
+function getConfig(env = process.env) {
+  const home = homedir();
+  const relayHome = path.resolve(env.WEB_AI_RELAY_HOME || path.join(home, '.local', 'web-ai-relay'));
+  const port = String(env.WEB_AI_RELAY_PORT || '9333').trim();
+  if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
+    fail('PARAMETER_ERROR', 'Invalid WEB_AI_RELAY_PORT');
+  }
+  const outRoot = path.resolve(env.WEB_AI_RELAY_OUT_DIR || path.join(home, 'WebAIRelayOutputs'));
+  return {
+    relayHome,
+    port,
+    defaultCdp: `http://127.0.0.1:${port}`,
+    defaultState: path.join(relayHome, 'state'),
+    defaultHold: path.join(relayHome, 'home', '.ai-browser-bridge', 'chrome-hold.sock'),
+    outRoot,
+    defaultOut: path.join(outRoot, month()),
+  };
+}
+
+async function loadChromium() {
+  const relayHome = process.env.WEB_AI_RELAY_HOME
+    ? path.resolve(process.env.WEB_AI_RELAY_HOME)
+    : path.join(homedir(), '.local', 'web-ai-relay');
+  const candidates = [
+    pathToFileURL(path.join(relayHome, 'node_modules', 'playwright-core', 'index.mjs')).href,
+    'playwright-core',
+    pathToFileURL(path.join(REPO_ROOT, 'node_modules', 'playwright-core', 'index.mjs')).href,
+  ];
+  let lastError;
+  for (const spec of candidates) {
+    try {
+      const mod = await import(spec);
+      if (mod?.chromium) return mod.chromium;
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  fail('MEDIA_ERROR', 'playwright-core is not available: ' + String(lastError?.message || 'not found'));
+}
+
+const SELECTORS = Object.freeze({
+  assistant: "model-response, message-content, .model-response-text, .response-content, [data-message-author='assistant']",
+  user: "user-query, .query-text, .user-query, [data-message-author='user']",
+  generating: 'button[aria-label="Stop response"],button[aria-label*="停止"],.send-button.stop button,[data-generating="true"]',
+  control: 'button, a[download], a[target="_blank"], [role="button"]',
+  label: /^(?:download(?: (?:original(?: image)?|full[- ]size(?: image)?|image|file|attachment|document|video|mp4|webm|mov|docx|word|xlsx|pptx|png|pdf))?|下载(?:原图|图片|文件|附件|文档|视频|影片|完整尺寸(?:图片)?|高清(?:图片)?)?|下載(?:原圖|圖片|檔案|附件|文件|影片|視頻)?)$/i,
+  exportMenuLabel: /^(?:export|导出|匯出|導出)$/i,
+  region: 'figure, generated-image, .generated-image, generated-file, generated-file-senna-preview, generated-video, .generated-video, .video-container, attachment-card, [data-media-item], [data-attachment], .attachment-card, .image-container',
+  fileRegion: 'generated-file, generated-file-senna-preview',
+  videoRegion: 'video, generated-video, .generated-video, .video-container, [data-video-item]',
+});
+
+function options(argv, env = process.env) {
+  const cfg = getConfig(env);
+  const command = argv[0];
+  if (!['fetch', 'reset', 'check'].includes(command)) fail('PARAMETER_ERROR', 'Expected fetch, reset, or check');
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args: argv.slice(1),
+      strict: true,
+      allowPositionals: false,
+      options: {
+        kind: { type: 'string' },
+        'cdp-url': { type: 'string' },
+        'allowed-url-regex': { type: 'string' },
+        'conversation-url': { type: 'string' },
+        'out-dir': { type: 'string' },
+        'hold-sock': { type: 'string' },
+        'state-dir': { type: 'string' },
+        timeout: { type: 'string' },
+        'stall-timeout': { type: 'string' },
+        'max-bytes': { type: 'string' },
+        'inspect-only': { type: 'boolean' },
+        reload: { type: 'boolean' },
+        'reload-if-idle': { type: 'string' },
+        'expected-prompt': { type: 'string' },
+        json: { type: 'boolean' },
+      },
+    }));
+  } catch (e) {
+    fail('PARAMETER_ERROR', e.message);
+  }
+  const kind = values.kind;
+  if (command === 'fetch' && !['image', 'file', 'video'].includes(kind)) {
+    fail('PARAMETER_ERROR', 'fetch accepts --kind image|file|video (audio 暂未启用)');
+  }
+  if (command === 'reset' && ['kind', 'conversation-url', 'out-dir', 'timeout', 'stall-timeout', 'max-bytes', 'inspect-only', 'reload', 'reload-if-idle', 'expected-prompt'].some(k => k in values)) {
+    fail('PARAMETER_ERROR', 'reset accepts endpoint, state, hold and json only');
+  }
+  if (command === 'check' && ['kind', 'out-dir', 'stall-timeout', 'max-bytes', 'inspect-only'].some(k => k in values)) {
+    fail('PARAMETER_ERROR', 'check accepts conversation-url, reload, reload-if-idle, expected-prompt, timeout, endpoint, state, hold and json only');
+  }
+  const cdp = values['cdp-url'] || cfg.defaultCdp;
+  const regex = values['allowed-url-regex'] || DEFAULT_REGEX;
+  let url;
+  try { url = new URL(cdp); } catch { fail('PARAMETER_ERROR', 'Invalid CDP URL'); }
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.pathname !== '/' || url.search || url.hash || url.username || url.password) {
+    fail('PARAMETER_ERROR', 'CDP must be an explicit loopback port');
+  }
+  if (regex !== DEFAULT_REGEX && (regex !== '^file://' || url.port === cfg.port)) {
+    fail('PARAMETER_ERROR', 'URL override only allowed for isolated file:// fixture');
+  }
+  if (url.port !== cfg.port && regex !== '^file://') {
+    fail('PARAMETER_ERROR', 'Nonproduction endpoints require isolated file fixture regex');
+  }
+  if (url.port === cfg.port && (
+    (values['state-dir'] && path.resolve(values['state-dir']) !== cfg.defaultState) ||
+    (values['hold-sock'] && path.resolve(values['hold-sock']) !== cfg.defaultHold)
+  )) {
+    fail('PARAMETER_ERROR', 'Production hold/state paths are fixed; overrides are isolated-test only');
+  }
+  const number = (key, def, max) => {
+    const n = values[key] === undefined ? def : Number(values[key]);
+    if (!Number.isSafeInteger(n) || n < 1 || n > max) fail('PARAMETER_ERROR', 'Invalid --' + key);
+    return n;
+  };
+  const timeoutDef = command === 'check' ? 30000 : kind === 'video' ? 600000 : kind === 'image' ? 180000 : 120000;
+  const timeoutMax = kind === 'video' ? 1200000 : 300000;
+  const stallDef = kind === 'video' ? 90000 : 60000;
+  const maxDef = kind === 'video' ? 256 * 1024 * 1024 : kind === 'image' ? 64 * 1024 * 1024 : 200 * 1024 * 1024;
+  const reloadIfIdle = values['reload-if-idle'] === undefined ? null : number('reload-if-idle', 600, 86400);
+  return {
+    command,
+    kind,
+    cdp: url.origin,
+    regex,
+    allowed: new RegExp(regex),
+    conversation: values['conversation-url'],
+    state: path.resolve(values['state-dir'] || cfg.defaultState),
+    out: path.resolve(values['out-dir'] || cfg.defaultOut),
+    hold: path.resolve(values['hold-sock'] || cfg.defaultHold),
+    timeout: number('timeout', timeoutDef, timeoutMax),
+    stall: number('stall-timeout', stallDef, 300000),
+    max: number('max-bytes', maxDef, 2 ** 31 - 1),
+    inspect: !!values['inspect-only'],
+    reload: !!values.reload,
+    reloadIfIdle,
+    expectedPrompt: values['expected-prompt'],
+  };
+}
+
+async function holdStatus(sock) {
+  if (!await exists(sock)) return { active: 0, listener: false };
+  const info = await fs.lstat(sock);
+  if (!info.isSocket() || info.isSymbolicLink()) fail('HOLD_BUSY', 'Unexpected hold socket object');
+  let pids;
+  try {
+    pids = run('/usr/sbin/lsof', ['-nP', '-t', sock], 4000).trim().split(/\s+/).filter(Boolean);
+  } catch (e) {
+    if (e.status === 1 && !String(e.stderr || '').trim()) return { active: 0, listener: false };
+    fail('HOLD_BUSY', 'Cannot inspect hold socket');
+  }
+  pids = [...new Set(pids)];
+  if (pids.length !== 1) fail('HOLD_BUSY', 'Hold listener ownership ambiguous');
+  let lines;
+  try {
+    lines = run('/usr/sbin/lsof', ['-nP', '-a', '-p', pids[0], '-U'], 4000).trim().split('\n').slice(1);
+  } catch {
+    fail('HOLD_BUSY', 'Cannot inspect hold clients');
+  }
+  // The idle server has one Unix listening socket; any additional open Unix
+  // socket is conservatively busy. No test connection to the hold is made.
+  const listeners = lines.filter(l => l.endsWith(' ' + sock));
+  if (listeners.length !== 1 || lines.length !== 1) fail('HOLD_BUSY', 'Hold has active clients or uncertain socket state');
+  return { active: 0, listener: true };
+}
+
+async function lease(o) {
+  await safeDir(o.state);
+  const f = path.join(o.state, 'media-fetch.lock');
+  const dirty = path.join(o.state, 'media-dirty.json');
+  const guard = path.join(o.state, 'media-reset.lock');
+  const id = randomUUID();
+  let ownsGuard = false;
+  async function create(p) {
+    const h = await fs.open(p, 'wx', 0o600);
+    try { await h.writeFile(JSON.stringify({ pid: process.pid, id, cdp: o.cdp }) + '\n'); }
+    finally { await h.close(); }
+  }
+  if (o.command === 'fetch' || o.command === 'check') {
+    if (o.command === 'fetch' && await exists(dirty)) fail('DIRTY_STATE_REQUIRES_RESET');
+    if (await exists(guard)) fail('MEDIA_BUSY', 'Reset guard exists');
+  } else {
+    try { await create(guard); ownsGuard = true; }
+    catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      fail('MEDIA_BUSY', 'Reset guard exists; inspect stale guard before recovery');
+    }
+  }
+  try {
+    try { await create(f); }
+    catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      let old;
+      try { old = await readJSON(f); } catch { fail('MEDIA_BUSY', 'Uncertain lock ownership; preserve lock'); }
+      if (!Number.isSafeInteger(old.pid) || old.pid < 1 || !UUID.test(old.id || '')) {
+        fail('MEDIA_BUSY', 'Invalid lock identity; preserve lock');
+      }
+      if (live(old.pid)) fail('MEDIA_BUSY');
+      if (o.command !== 'reset') fail('DIRTY_STATE_REQUIRES_RESET', 'Stale task lock');
+      if (old.cdp && old.cdp !== o.cdp) fail('DIRTY_STATE_REQUIRES_RESET', 'Reset must use original endpoint');
+      await fs.unlink(f);
+      try { await create(f); }
+      catch (e2) { if (e2.code === 'EEXIST') fail('MEDIA_BUSY'); throw e2; }
+    }
+  } catch (e) {
+    if (ownsGuard) await fs.unlink(guard);
+    throw e;
+  }
+  return {
+    id,
+    dirty,
+    async release() {
+      const owner = await readJSON(f).catch(() => null);
+      if (owner?.id === id) await fs.unlink(f);
+      if (ownsGuard) await fs.unlink(guard);
+    },
+  };
+}
+
+async function selectPage(browser, o, result) {
+  const candidates = browser.contexts().flatMap(c =>
+    c.pages().filter(p => !p.isClosed() && o.allowed.test(p.url())).map(p => ({ c, p }))
+  );
+  if (candidates.length !== 1) fail('TAB_COUNT_INVALID', 'Expected exactly one matching tab, found ' + candidates.length);
+  const { c, p } = candidates[0];
+  result.conversationUrl = p.url();
+  if (o.conversation !== undefined && o.conversation !== p.url()) fail('CONVERSATION_MISMATCH');
+  return { context: c, page: p };
+}
+
+async function scope(page, o, deadline) {
+  while (Date.now() < deadline) {
+    const h = await page.evaluateHandle(({ assistant, user, generating }) => {
+      const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+      if ([...document.querySelectorAll(generating)].some(visible)) return null;
+      const roots = [...document.querySelectorAll(assistant)].filter(e => !e.parentElement?.closest(assistant) && !e.closest(user) && visible(e));
+      const last = roots.at(-1);
+      if (!last) return null;
+      const latest = [...document.querySelectorAll(user)].filter(e => !e.parentElement?.closest(user) && visible(e)).at(-1);
+      if (latest && (last.compareDocumentPosition(latest) & Node.DOCUMENT_POSITION_FOLLOWING)) return null;
+      return last;
+    }, SELECTORS);
+    const el = h.asElement();
+    if (el) return el;
+    await h.dispose();
+    if (o.inspect) fail('STILL_GENERATING', 'No completed response');
+    await sleep(Math.min(200, Math.max(1, deadline - Date.now())));
+  }
+  fail('STILL_GENERATING', 'No completed last response before timeout');
+}
+
+async function discover(root, o, hover) {
+  // A stable last-response handle and exact bounded element handles, never
+  // page-wide button clicks. Hover dispatches DOM events, no OS cursor/focus.
+  if (hover) {
+    await root.evaluate((r, s) => {
+      const targets = [r, ...r.querySelectorAll(s.region + ', img, video')].filter(e => e.isConnected);
+      for (const node of targets) {
+        for (const name of ['pointerover', 'mouseover', 'mouseenter', 'pointerenter']) {
+          node.dispatchEvent(new MouseEvent(name, { bubbles: name.endsWith('over'), view: window }));
+        }
+      }
+    }, SELECTORS);
+  }
+  if (hover) await sleep(180);
+  const selector = { ...SELECTORS, label: SELECTORS.label.source, exportMenuLabel: SELECTORS.exportMenuLabel.source };
+  const rows = await root.evaluate((r, s) => {
+    const re = new RegExp(s.label, 'i');
+    const exportRe = new RegExp(s.exportMenuLabel, 'i');
+    const visible = e =>
+      e.getClientRects().length > 0 &&
+      getComputedStyle(e).visibility !== 'hidden' &&
+      getComputedStyle(e).display !== 'none' &&
+      getComputedStyle(e).opacity !== '0';
+    const all = [...r.querySelectorAll(s.control)];
+    const images = [...r.querySelectorAll('img')].filter(i => i.naturalWidth > 0 && i.naturalHeight > 0 && !i.closest(s.fileRegion));
+    const data = [];
+    for (let i = 0; i < all.length; i++) {
+      const e = all[i];
+      if (e.disabled || e.getAttribute('aria-disabled') === 'true') continue;
+      const inFileCard = e.closest(s.fileRegion);
+      const txt = (e.textContent || '').trim();
+      if (inFileCard) {
+        const hasExportIcon = Boolean(e.closest('gem-button[fonticonname="file_export"]') || e.querySelector('mat-icon[fonticon="file_export"]'));
+        const isExportTrigger = (exportRe.test(txt) || hasExportIcon) && (e.getAttribute('aria-haspopup') === 'true' || Boolean(e.getAttribute('aria-controls')));
+        if (isExportTrigger) {
+          const cardTitle = inFileCard.querySelector('.title[title]')?.getAttribute('title') || null;
+          data.push({
+            index: i,
+            label: txt || 'Export',
+            visible: visible(e),
+            kind: 'file',
+            action: 'export-menu-download',
+            menuId: e.getAttribute('aria-controls') || null,
+            natural: null,
+            suggestedFilename: cardTitle,
+            region: inFileCard.tagName,
+          });
+          continue;
+        }
+      }
+      const labels = ['aria-label', 'title', 'mattooltip', 'data-tooltip'].map(n => e.getAttribute(n)?.trim() || '');
+      if (txt.length <= 100) labels.push(txt);
+      const label = labels.find(x => re.test(x));
+      if (!label && !e.hasAttribute('download')) continue;
+      let natural = null;
+      if (!inFileCard) {
+        for (let p = e.parentElement; p && r.contains(p); p = p.parentElement) {
+          const imgs = [...p.querySelectorAll('img')].filter(im => images.includes(im));
+          if (imgs.length === 1) { natural = { width: imgs[0].naturalWidth, height: imgs[0].naturalHeight }; break; }
+          if (imgs.length > 1) break;
+        }
+      }
+      const candidate = e.closest(s.region);
+      const isVideo = /\b(?:video|mp4|webm|mov)\b|视频|影片|視頻/i.test(label || '') || Boolean(e.closest(s.videoRegion)) || Boolean(candidate && candidate.querySelector('video'));
+      const isImage = !isVideo && !inFileCard && (/image|原图|图片|原圖|圖片/i.test(label || '') || !!natural);
+      if (!natural && isImage && images.length === 1) natural = { width: images[0].naturalWidth, height: images[0].naturalHeight };
+      data.push({
+        index: i,
+        label: label || 'download attribute',
+        visible: visible(e),
+        kind: isVideo ? 'video' : isImage ? 'image' : 'file',
+        action: 'click',
+        natural,
+        suggestedFilename: e.getAttribute('download') || null,
+        region: candidate?.tagName || null,
+      });
+    }
+    return { controls: data, images: images.map(i => ({ width: i.naturalWidth, height: i.naturalHeight })) };
+  }, selector);
+  const handles = await root.$$(SELECTORS.control);
+  rows.selected = rows.controls.filter(c => c.visible && c.kind === o.kind);
+  return { rows, handles };
+}
+
+// Track only the selected page and descendants established by CDP lineage.
+// Detached frame IDs remain valid for this short-lived download window.
+function trackPageFrames(pageSession) {
+  const ownedFrames = new Set();
+  const trace = [];
+  const note = (event, frameId, parentFrameId) => trace.push({ event, frameId: frameId || null, parentFrameId: parentFrameId || null });
+  const add = (event, id, parent, allowed) => {
+    if (allowed && id) { ownedFrames.add(id); note(event, id, parent); }
+    else note(event + '.rejected', id, parent);
+  };
+  const attached = e => add('Page.frameAttached', e.frameId, e.parentFrameId, ownedFrames.has(e.parentFrameId));
+  const navigated = e => {
+    const f = e.frame;
+    add('Page.frameNavigated', f?.id, f?.parentId, !!f && (!f.parentId || ownedFrames.has(f.parentId)));
+  };
+  const detached = e => note('Page.frameDetached', e.frameId);
+  pageSession.on('Page.frameAttached', attached);
+  pageSession.on('Page.frameNavigated', navigated);
+  pageSession.on('Page.frameDetached', detached);
+  return {
+    ownedFrames,
+    trace,
+    note,
+    async start() {
+      await pageSession.send('Page.enable');
+      const tree = (await pageSession.send('Page.getFrameTree')).frameTree;
+      function collect(node, parent) {
+        if (!node?.frame?.id) fail('MEDIA_ERROR', 'Missing frame tree ID');
+        add('Page.getFrameTree', node.frame.id, parent, true);
+        for (const child of node.childFrames || []) collect(child, node.frame.id);
+      }
+      collect(tree, null);
+    },
+    stop() {
+      pageSession.off('Page.frameAttached', attached);
+      pageSession.off('Page.frameNavigated', navigated);
+      pageSession.off('Page.frameDetached', detached);
+    },
+  };
+}
+
+class DownloadWindow {
+  constructor(session, { ownedFrames, frameNote, targetId, stage, limit, stall, deadline, record }) {
+    Object.assign(this, { session, ownedFrames, frameNote, targetId, stage, limit, stall, deadline, record });
+    this.owned = new Set();
+    this.foreign = new Set();
+    this.progress = new Map();
+    this.active = null;
+    this.pending = new Set();
+    this.foreignLog = [];
+    this.transientPopups = new Map();
+    const isAllowedDownloadUrl = u =>
+      !u || u === 'about:blank' ||
+      /^https:\/\/(?:contribution\.usercontent\.google\.com|lh\d+\.googleusercontent\.com|storage\.googleapis\.com|generativelanguage\.googleapis\.com)\//.test(u);
+    this.begin = e => {
+      if (!UUID.test(e.guid)) return;
+      const a = this.active;
+      let belongs = this.ownedFrames.has(e.frameId);
+      let fromTransient = false;
+      if (!belongs && a && !a.guid && this.transientPopups.has(e.frameId)) {
+        this.ownedFrames.add(e.frameId);
+        this.transientPopups.get(e.frameId).claimedDownload = true;
+        belongs = true;
+        fromTransient = true;
+      }
+      this.frameNote?.(
+        fromTransient ? 'Browser.downloadWillBegin.ownedTransientPage'
+          : belongs ? 'Browser.downloadWillBegin.ownedFrame'
+            : 'Browser.downloadWillBegin.foreignFrame',
+        e.frameId
+      );
+      if (a && belongs && !a.guid && Date.now() <= this.deadline && !this.owned.has(e.guid)) {
+        a.guid = e.guid;
+        a.begin = e;
+        a.last = Date.now();
+        this.owned.add(e.guid);
+        this.pending.add(e.guid);
+      } else {
+        if (a && belongs) a.ambiguous = true;
+        this.foreign.add(e.guid);
+        this.foreignLog.push({
+          guid: e.guid,
+          frameId: e.frameId,
+          suggestedFilename: e.suggestedFilename,
+          quarantinePath: path.join(this.stage, e.guid),
+        });
+      }
+      // Persist ownership before any cleanup. A failure is a fail-closed unknown file.
+      this.persist = this.persist.then(() => this.record([...this.owned], [...this.foreign])).catch(errWrite => { this.recordError = errWrite; });
+    };
+    this.prog = e => {
+      if (!this.owned.has(e.guid)) return;
+      const a = this.active;
+      const previous = this.progress.get(e.guid);
+      this.progress.set(e.guid, e);
+      if (a?.guid === e.guid) {
+        if (!previous || e.receivedBytes > previous.receivedBytes) a.last = Date.now();
+        if (Math.max(e.totalBytes || 0, e.receivedBytes || 0) > this.limit) {
+          a.over = true;
+          this.cancel(e.guid);
+        }
+      }
+      if (e.state === 'completed' || e.state === 'canceled') this.pending.delete(e.guid);
+    };
+    this.target = e => {
+      const t = e.targetInfo;
+      if (t?.type === 'iframe') {
+        const parentFrame = t.parentFrameId || t.openerFrameId || null;
+        const belongs = !!t.targetId && !!parentFrame && this.ownedFrames.has(parentFrame);
+        if (belongs) this.ownedFrames.add(t.targetId);
+        this.frameNote?.(belongs ? 'Target.targetCreated.iframe' : 'Target.targetCreated.iframe.rejected', t.targetId, parentFrame);
+      }
+      if (this.active && t?.type === 'page') {
+        const sameOpener = t.openerId === this.targetId && (!t.openerFrameId || this.ownedFrames.has(t.openerFrameId));
+        if (sameOpener && !this.active.guid && isAllowedDownloadUrl(t.url || '')) {
+          this.transientPopups.set(t.targetId, { openedAt: Date.now(), destroyed: false, claimedDownload: false, url: t.url || '' });
+          this.frameNote?.('Target.targetCreated.transientDownloadPage', t.targetId, t.openerFrameId || t.openerId);
+        } else if (t.openerId === this.targetId || !t.openerId) {
+          this.active.popup = true;
+        }
+      }
+    };
+    this.targetChanged = e => {
+      const t = e.targetInfo;
+      if (this.active && t?.type === 'page' && this.transientPopups.has(t.targetId)) {
+        const rec = this.transientPopups.get(t.targetId);
+        rec.url = t.url || '';
+        if (!isAllowedDownloadUrl(rec.url)) this.active.popup = true;
+      }
+    };
+    this.targetDestroyed = e => {
+      const rec = this.transientPopups.get(e.targetId);
+      if (rec) {
+        rec.destroyed = true;
+        this.frameNote?.('Target.targetDestroyed.transientDownloadPage', e.targetId);
+      }
+    };
+    this.persist = Promise.resolve();
+    this.canceling = new Map();
+    this.cancelRequests = [];
+  }
+  async start() {
+    this.session.on('Browser.downloadWillBegin', this.begin);
+    this.session.on('Browser.downloadProgress', this.prog);
+    this.session.on('Target.targetCreated', this.target);
+    this.session.on('Target.targetInfoChanged', this.targetChanged);
+    this.session.on('Target.targetDestroyed', this.targetDestroyed);
+    await this.session.send('Target.setDiscoverTargets', { discover: true });
+    await this.session.send('Browser.setDownloadBehavior', { behavior: 'default' });
+    await this.session.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: this.stage, eventsEnabled: true });
+  }
+  cancel(guid) {
+    if (!this.owned.has(guid)) return Promise.resolve();
+    if (!this.canceling.has(guid)) {
+      this.cancelRequests.push(guid);
+      this.canceling.set(guid, this.session.send('Browser.cancelDownload', { guid }).catch(e => { this.cancelError = String(e.message); }));
+    }
+    return this.canceling.get(guid);
+  }
+  async take(click) {
+    const a = { guid: null, last: Date.now(), popup: false, over: false, ambiguous: false };
+    this.active = a;
+    this.transientPopups.clear();
+    const checkPopups = (finalizing = false) => {
+      const now = Date.now();
+      for (const rec of this.transientPopups.values()) {
+        if (!rec.claimedDownload && !rec.destroyed && now - rec.openedAt >= 1800) a.popup = true;
+        if (finalizing && !rec.destroyed) a.popup = true;
+      }
+    };
+    try {
+      await click();
+      while (Date.now() < this.deadline) {
+        checkPopups(false);
+        if (this.recordError) fail('STATE_WRITE_FAILED');
+        if (a.popup) fail('OPENED_NEW_TAB');
+        if (a.ambiguous) fail('DOWNLOAD_CONFLICT', 'Multiple same-frame GUIDs');
+        if (a.over) { await this.cancel(a.guid); fail('FILE_TOO_LARGE'); }
+        const p = a.guid && this.progress.get(a.guid);
+        if (p?.state === 'canceled') fail('DOWNLOAD_CANCELED');
+        if (p?.state === 'completed') {
+          // Let already-queued competing begin/target events settle before claiming.
+          await sleep(120);
+          await this.persist;
+          checkPopups(true);
+          if (a.popup) fail('OPENED_NEW_TAB');
+          if (a.ambiguous) fail('DOWNLOAD_CONFLICT');
+          if (a.over) fail('FILE_TOO_LARGE');
+          if (this.recordError) fail('STATE_WRITE_FAILED');
+          const f = path.join(this.stage, a.guid);
+          const stat = await fs.lstat(f);
+          if (!stat.isFile() || stat.isSymbolicLink()) fail('INVALID_FILE_CONTENT');
+          if (stat.size > this.limit) { await this.cancel(a.guid); fail('FILE_TOO_LARGE'); }
+          return { guid: a.guid, filename: a.begin.suggestedFilename, path: f, bytes: stat.size };
+        }
+        if (a.guid && Date.now() - a.last >= this.stall) { await this.cancel(a.guid); fail('DOWNLOAD_STALLED'); }
+        await sleep(30);
+      }
+      fail(a.guid ? 'DOWNLOAD_TIMEOUT' : 'NO_DOWNLOAD_STARTED');
+    } finally {
+      this.active = null;
+    }
+  }
+  async finish() {
+    for (const guid of this.pending) await this.cancel(guid);
+    await this.persist;
+    // Restore always, even if cancel RPC lost the race with completed event.
+    await this.session.send('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: false });
+    this.session.off('Browser.downloadWillBegin', this.begin);
+    this.session.off('Browser.downloadProgress', this.prog);
+    this.session.off('Target.targetCreated', this.target);
+    this.session.off('Target.targetInfoChanged', this.targetChanged);
+    this.session.off('Target.targetDestroyed', this.targetDestroyed);
+  }
+}
+
+function cleanName(raw) {
+  let n = String(raw || '').normalize('NFC');
+  if (!n || /[\x00-\x1f\x7f\/\\]|\.{2}|^\s*\.|[<>:"|?*]/.test(n)) fail('INVALID_FILE_CONTENT', 'Unsafe suggested filename');
+  n = n.trim();
+  if (!n || Buffer.byteLength(n) > 180) fail('INVALID_FILE_CONTENT', 'Invalid filename length');
+  return n;
+}
+
+function imageType(b) {
+  if (b.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'png';
+  if (b[0] === 255 && b[1] === 216 && b[2] === 255) return 'jpeg';
+  if (b.subarray(0, 4).toString() === 'RIFF' && b.subarray(8, 12).toString() === 'WEBP') return 'webp';
+  if (/^GIF8[79]a/.test(b.subarray(0, 6).toString())) return 'gif';
+  if (b.subarray(4, 8).toString() === 'ftyp' && /avif|avis/.test(b.subarray(8, 32).toString())) return 'avif';
+  return null;
+}
+
+function imageInfo(f) {
+  const s = run('/usr/bin/sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', '-g', 'orientation', f]);
+  const width = Number(s.match(/pixelWidth:\s*(\d+)/)?.[1]);
+  const height = Number(s.match(/pixelHeight:\s*(\d+)/)?.[1]);
+  const orientation = Number(s.match(/orientation:\s*(\d+)/)?.[1] || 1);
+  if (!width || !height || orientation < 1 || orientation > 8) fail('INVALID_FILE_CONTENT', 'sips invalid dimensions');
+  return { width: orientation >= 5 ? height : width, height: orientation >= 5 ? width : height, orientation };
+}
+
+function parseIsoBoxes(buf, start, end) {
+  const boxes = [];
+  let off = start;
+  while (off + 8 <= end) {
+    let size = buf.readUInt32BE(off);
+    const type = buf.subarray(off + 4, off + 8).toString('latin1');
+    let hdr = 8;
+    if (size === 1) {
+      if (off + 16 > end) return null;
+      size = Number(buf.readBigUInt64BE(off + 8));
+      hdr = 16;
+    } else if (size === 0) {
+      size = end - off;
+    }
+    if (!Number.isSafeInteger(size) || size < hdr || off + size > end) return null;
+    boxes.push({ type, start: off, hdr, size, end: off + size });
+    off += size;
+  }
+  return off === end ? boxes : null;
+}
+
+function videoInfo(b, ext) {
+  if (b.length < 256) fail('INVALID_FILE_CONTENT', 'Video file too small');
+  if (ext === '.mp4' || ext === '.mov') {
+    const top = parseIsoBoxes(b, 0, b.length);
+    if (!top) fail('INVALID_FILE_CONTENT', 'Truncated or invalid ISO BMFF container');
+    const ftyp = top.find(x => x.type === 'ftyp');
+    if (!ftyp) fail('INVALID_FILE_CONTENT', 'Missing ftyp box');
+    const brands = b.subarray(ftyp.start + ftyp.hdr, Math.min(ftyp.end, ftyp.start + ftyp.hdr + 64)).toString('latin1');
+    if (/avif|avis/.test(brands)) fail('INVALID_FILE_CONTENT', 'AVIF image is not a video');
+    const moov = top.find(x => x.type === 'moov');
+    const mdat = top.find(x => x.type === 'mdat');
+    if (!moov || !mdat) fail('INVALID_FILE_CONTENT', 'Missing moov or mdat box');
+    const sub = parseIsoBoxes(b, moov.start + moov.hdr, moov.end);
+    if (!sub) fail('INVALID_FILE_CONTENT', 'Corrupt moov container');
+    const mvhd = sub.find(x => x.type === 'mvhd');
+    const trak = sub.find(x => x.type === 'trak');
+    if (!mvhd || !trak) fail('INVALID_FILE_CONTENT', 'Missing mvhd or trak box');
+    const ver = b[mvhd.start + mvhd.hdr];
+    const timescale = ver === 1 ? b.readUInt32BE(mvhd.start + mvhd.hdr + 20) : b.readUInt32BE(mvhd.start + mvhd.hdr + 12);
+    const dur = ver === 1 ? Number(b.readBigUInt64BE(mvhd.start + mvhd.hdr + 24)) : b.readUInt32BE(mvhd.start + mvhd.hdr + 16);
+    if (!timescale || !dur) fail('INVALID_FILE_CONTENT', 'Invalid video duration');
+    return { durationSec: Number((dur / timescale).toFixed(2)), container: ext.slice(1) };
+  }
+  if (ext === '.webm') {
+    if (!(b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3)) fail('INVALID_FILE_CONTENT', 'Invalid EBML magic');
+    if (!b.subarray(0, 64).toString('latin1').includes('webm')) fail('INVALID_FILE_CONTENT', 'Missing webm doctype');
+    if (b.indexOf(Buffer.from([0x18, 0x53, 0x80, 0x67])) < 0) fail('INVALID_FILE_CONTENT', 'Missing WebM Segment');
+    return { durationSec: null, container: 'webm' };
+  }
+  fail('INVALID_FILE_CONTENT', 'Video extension not allowlisted');
+}
+
+async function validate(download, kind, natural, stage) {
+  const name = cleanName(download.filename);
+  const ext = path.extname(name).toLowerCase();
+  const b = await fs.readFile(download.path);
+  const result = { ...download, name, sha256: createHash('sha256').update(b).digest('hex'), display: null };
+  try {
+    if (kind === 'image') {
+      const type = imageType(b);
+      if (!type || !({ png: ['.png'], jpeg: ['.jpg', '.jpeg'], webp: ['.webp'], gif: ['.gif'], avif: ['.avif'] }[type].includes(ext))) {
+        fail('INVALID_FILE_CONTENT', 'Image signature/extension mismatch');
+      }
+      const actual = imageInfo(download.path);
+      result.width = actual.width;
+      result.height = actual.height;
+      result.natural = natural;
+      if (!natural?.width || !natural?.height) fail('INVALID_FILE_CONTENT', 'No trustworthy natural dimensions');
+      if (actual.width < natural.width || actual.height < natural.height) fail('RESOLUTION_BELOW_NATURAL');
+      // Conversion is a true decode; separate original and presentation copy.
+      const display = path.join(stage, download.guid + '.display.jpg');
+      try {
+        for (const [size, quality] of [[2048, 85], [1600, 75], [1280, 65], [960, 55], [640, 45]]) {
+          run('/usr/bin/sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', String(quality), '-Z', String(size), download.path, '--out', display]);
+          const d = imageInfo(display);
+          const stat = await fs.stat(display);
+          if (actual.orientation === 1 && d.orientation === 1 && stat.size > 0 && stat.size <= 4000000) {
+            result.display = display;
+            result.displayBytes = stat.size;
+            break;
+          }
+        }
+      } catch (e) {
+        fail('INVALID_FILE_CONTENT', 'sips failed to decode image: ' + e.message.slice(0, 160));
+      }
+      if (!result.display) await fs.rm(display, { force: true });
+    } else if (kind === 'video') {
+      const info = videoInfo(b, ext);
+      result.durationSec = info.durationSec;
+      result.container = info.container;
+    } else if (ext === '.pdf') {
+      const tail = b.subarray(-2048).toString('latin1');
+      const xref = Number(tail.match(/startxref\s+(\d+)\s+%%EOF\s*$/)?.[1]);
+      if (!b.subarray(0, 5).equals(Buffer.from('%PDF-')) || !Number.isSafeInteger(xref) || xref < 5 || xref >= b.length || !(/^(?:xref\b|\d+\s+\d+\s+obj\b)/.test(b.subarray(xref, xref + 48).toString('latin1')))) {
+        fail('INVALID_FILE_CONTENT', 'PDF header/trailer/xref invalid');
+      }
+      run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', 'ObjC.import("PDFKit"); function run(a){let d=$.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(a[0]));if(!d||d.isNil()||Number(d.pageCount)<1)throw Error("bad PDF");return String(d.pageCount);}', download.path]);
+    } else if (['.zip', '.docx', '.xlsx', '.pptx'].includes(ext)) {
+      if (b[0] !== 80 || b[1] !== 75 || !['0304', '0506'].includes(b.subarray(2, 4).toString('hex'))) fail('INVALID_FILE_CONTENT', 'ZIP magic');
+      const list = run('/usr/bin/unzip', ['-Z1', download.path]).trim().split('\n');
+      if (list.some(n => /^\//.test(n) || n.split('/').includes('..') || n.includes('\\'))) fail('INVALID_FILE_CONTENT', 'Unsafe ZIP entry');
+      run('/usr/bin/unzip', ['-t', download.path]);
+      const required = { '.docx': 'word/document.xml', '.xlsx': 'xl/workbook.xml', '.pptx': 'ppt/presentation.xml' }[ext];
+      if (required && ![required, '[Content_Types].xml', '_rels/.rels'].every(n => list.includes(n))) fail('INVALID_FILE_CONTENT', 'OOXML manifest missing');
+    } else if (['.csv', '.txt', '.md', '.json'].includes(ext)) {
+      const t = new TextDecoder('utf-8', { fatal: true }).decode(b);
+      if (t.includes('\0')) fail('INVALID_FILE_CONTENT', 'NUL in text');
+      if (ext === '.json') JSON.parse(t);
+    } else {
+      fail('INVALID_FILE_CONTENT', 'File extension not allowlisted');
+    }
+  } catch (e) {
+    if (['INVALID_FILE_CONTENT', 'RESOLUTION_BELOW_NATURAL'].includes(e.code)) throw e;
+    fail('INVALID_FILE_CONTENT', String(e.message).slice(0, 200));
+  }
+  return result;
+}
+
+async function cleanupStage(stage, owned, foreign, warnings) {
+  for (const guid of owned) {
+    if (UUID.test(guid) && !foreign.includes(guid)) {
+      for (const suffix of ['', '.crdownload', '.display.jpg']) {
+        await fs.rm(path.join(stage, guid + suffix), { force: true });
+      }
+    }
+  }
+  const names = (await fs.readdir(stage)).filter(n => n !== 'manifest.json');
+  if (names.length) {
+    warnings.push({ code: 'QUARANTINE_RETAINED', path: stage, files: names });
+    return;
+  }
+  await fs.rm(path.join(stage, 'manifest.json'), { force: true });
+  await fs.rmdir(stage);
+}
+
+async function archive(v, out, url, kind) {
+  await safeDir(out);
+  async function put(src, name) {
+    const ext = path.extname(name);
+    const stem = name.slice(0, name.length - ext.length);
+    const temp = path.join(out, '.media-' + randomUUID() + '.tmp');
+    try {
+      await fs.copyFile(src, temp, fs.constants.COPYFILE_EXCL);
+      await fs.chmod(temp, 0o600);
+      for (let i = 0; i < 20; i++) {
+        const dest = path.join(out, i ? stem + '-' + randomUUID().slice(0, 8) + ext : name);
+        try { await fs.link(temp, dest); return dest; }
+        catch (e) { if (e.code !== 'EEXIST') throw e; }
+      }
+      fail('ARCHIVE_FAILED', 'Could not allocate unique filename');
+    } finally {
+      await fs.rm(temp, { force: true });
+    }
+  }
+  const originalPath = await put(v.path, v.name);
+  let displayPath = null;
+  if (v.display) {
+    try { displayPath = await put(v.display, path.basename(originalPath, path.extname(originalPath)) + '-display.jpg'); }
+    catch { /* original remains available */ }
+  }
+  const link = p => p.replace(/%/g, '%25').replace(/ /g, '%20').replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/#/g, '%23').replace(/\[/g, '%5B').replace(/\]/g, '%5D');
+  const mb = (v.bytes / (1024 * 1024)).toFixed(2);
+  let videoNote = null;
+  if (kind === 'video') {
+    const dur = v.durationSec ? `时长 ${v.durationSec}s，` : '';
+    const tier = v.bytes <= 50 * 1024 * 1024 ? '手机/电脑均可直接打开播放' : '体积超过 50 MB，手机远程读取较慢，建议电脑打开';
+    videoNote = `视频文件（${dur}${mb} MB；${tier}）`;
+  }
+  const markdown = [displayPath ? '![图片](' + link(displayPath) + ')' : null, videoNote, '[原件](' + link(originalPath) + ')', '[原网页对话](' + url + ')'].filter(Boolean).join('\n\n');
+  return {
+    bytes: v.bytes,
+    sha256: v.sha256,
+    originalPath,
+    displayPath,
+    displayBytes: displayPath ? v.displayBytes : null,
+    width: v.width,
+    height: v.height,
+    natural: v.natural,
+    durationSec: v.durationSec ?? null,
+    conversationUrl: url,
+    display_markdown: markdown,
+  };
+}
+
+async function execute(o, deps = {}) {
+  const result = { ok: false, code: null, conversationUrl: null, restoredDefault: null, items: [], warnings: [], foreignDownloads: [] };
+  const connect = deps.connect || (async endpoint => {
+    const chromium = await loadChromium();
+    return chromium.connectOverCDP(endpoint, { isLocal: true, noDefaults: true, timeout: 10000 });
+  });
+  const hold = deps.hold || holdStatus;
+  let lock, browser, session, pageSession, stage, dlWindow, frameTracker, root, manifest, dirtyStarted = false;
+  const validated = [];
+  let error = null;
+  try {
+    lock = await lease(o);
+    await hold(o.hold);
+    if (o.command === 'reset') {
+      if (await exists(lock.dirty)) {
+        let mark;
+        try { mark = await readJSON(lock.dirty); }
+        catch { fail('DIRTY_STATE_REQUIRES_RESET', 'Invalid dirty marker; preserve for manual review'); }
+        if (mark.cdp !== o.cdp) fail('DIRTY_STATE_REQUIRES_RESET', 'Reset endpoint differs from dirty marker');
+      }
+      browser = await connect(o.cdp);
+      session = await browser.newBrowserCDPSession();
+      await session.send('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: false });
+      result.restoredDefault = true;
+      const base = path.join(o.state, 'staging');
+      if (await exists(base)) {
+        await safeDir(base);
+        for (const name of await fs.readdir(base)) {
+          const dir = path.join(base, name);
+          const st = await fs.lstat(dir);
+          if (!UUID.test(name) || !st.isDirectory() || st.isSymbolicLink()) {
+            result.warnings.push({ code: 'UNKNOWN_STAGING_RETAINED', path: dir });
+            continue;
+          }
+          let m;
+          try { m = await readJSON(path.join(dir, 'manifest.json')); }
+          catch { result.warnings.push({ code: 'UNKNOWN_STAGING_RETAINED', path: dir }); continue; }
+          if (m.id !== name || m.cdp !== o.cdp || !Array.isArray(m.owned) || !Array.isArray(m.foreign) || live(m.pid)) {
+            result.warnings.push({ code: 'UNKNOWN_STAGING_RETAINED', path: dir });
+            continue;
+          }
+          await cleanupStage(dir, m.owned, m.foreign, result.warnings);
+        }
+      }
+      await fs.rm(lock.dirty, { force: true });
+      result.ok = true;
+      result.code = 'RESET_OK';
+    } else if (o.command === 'check') {
+      browser = await connect(o.cdp);
+      const { page } = await selectPage(browser, o, result);
+      const hasConvId = u => /\/app\/[0-9a-zA-Z_-]{8,}(?:[/?#]|$)/.test(String(u || ''));
+      const isBareNewChat = u => {
+        const s = String(u || '');
+        if (/^https:\/\/gemini\.google\.com\/app\/?(?:[?#].*)?$/.test(s)) return true;
+        return s.startsWith('file://') && !hasConvId(s);
+      };
+      const hydrate = async needTurns => {
+        const hydrateMax = needTurns ? 12000 : 8000;
+        const hDeadline = Date.now() + Math.min(hydrateMax, o.timeout);
+        while (Date.now() < hDeadline) {
+          const ready = await page.evaluate(({ assistant, user, needTurns: nt }) => {
+            const hasEditor = Boolean(document.querySelector('rich-textarea .ql-editor, [role="textbox"][contenteditable="true"], textarea'));
+            const hasTurns = document.querySelectorAll(user).length > 0 || document.querySelectorAll(assistant).length > 0;
+            return nt ? (hasTurns && hasEditor) : hasEditor;
+          }, { assistant: SELECTORS.assistant, user: SELECTORS.user, needTurns }).catch(() => false);
+          if (ready) {
+            await sleep(deps.hydrateSettleMs ?? 1800);
+            break;
+          }
+          await sleep(deps.pollIntervalMs ?? 250);
+        }
+      };
+      const takeSnap = async () => page.evaluate(({ assistant, user, generating }) => {
+        const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none';
+        const isGen = [...document.querySelectorAll(generating)].some(visible);
+        const users = [...document.querySelectorAll(user)].filter(e => !e.parentElement?.closest(user) && visible(e));
+        const models = [...document.querySelectorAll(assistant)].filter(e => !e.parentElement?.closest(assistant) && !e.closest(user) && visible(e));
+        const cleanUser = t => String(t || '').replace(/^\s*You said\s*/i, '').trim();
+        const cleanModel = t => String(t || '').replace(/^\s*Gemini said\s*\n?/i, '').replace(/\n?\s*0:00\s*\/\s*0:00\s*$/, '').trim();
+        const userTexts = users.map(e => cleanUser(e.innerText || e.textContent || ''));
+        const lastUser = users.at(-1) || null;
+        const lastModel = models.at(-1) || null;
+        const replyAfterLastUser = Boolean(lastModel && (!lastUser || Boolean(lastUser.compareDocumentPosition(lastModel) & Node.DOCUMENT_POSITION_FOLLOWING)));
+        const lastReplyText = replyAfterLastUser ? cleanModel(lastModel.innerText || lastModel.textContent || '') : '';
+        return {
+          generating: isGen,
+          userTurns: users.length,
+          modelTurns: models.length,
+          lastUserText: userTexts.at(-1) || '',
+          recentUserTexts: userTexts.slice(-2),
+          replyAfterLastUser,
+          lastReplyText,
+        };
+      }, SELECTORS);
+      const lastUsedPath = path.join(o.state, 'last-used.json');
+      let lastTs = null;
+      try {
+        const u = await readJSON(lastUsedPath);
+        if (Number.isFinite(u?.ts)) lastTs = u.ts;
+      } catch {}
+      const idleSeconds = lastTs === null ? null : Math.max(0, Math.floor((Date.now() - lastTs) / 1000));
+      let shouldReload = o.reload;
+      let skippedReloadReason = null;
+      if (!shouldReload && o.reloadIfIdle !== null && (idleSeconds === null || idleSeconds >= o.reloadIfIdle)) {
+        const pre = await page.evaluate(({ generating }) => {
+          const visible = e => e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none';
+          const isGen = [...document.querySelectorAll(generating)].some(visible);
+          const editor = document.querySelector('rich-textarea .ql-editor, [role="textbox"][contenteditable="true"], textarea');
+          const draft = (editor?.innerText || editor?.value || '').trim();
+          return { isGen, hasDraft: draft.length > 0 };
+        }, SELECTORS).catch(() => ({ isGen: false, hasDraft: false }));
+        if (pre.isGen) skippedReloadReason = 'generating';
+        else if (pre.hasDraft) skippedReloadReason = 'draft_present';
+        else shouldReload = true;
+      }
+      result.reloaded = false;
+      result.idleSeconds = idleSeconds;
+      result.skippedReloadReason = skippedReloadReason;
+      if (shouldReload) {
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: o.timeout });
+        result.reloaded = true;
+        await hydrate(hasConvId(page.url()));
+      }
+      let snap = await takeSnap();
+      const norm = s => String(s || '').replace(/\s+/g, '').toLowerCase();
+      const matchPrompt = s => {
+        if (!o.expectedPrompt) return null;
+        const needle = norm(o.expectedPrompt).slice(0, 30);
+        return Boolean(needle && s.recentUserTexts.some(t => norm(t).includes(needle)));
+      };
+      let promptFound = matchPrompt(snap);
+      let recoveredFromSidebar = false;
+      let sidebarChecked = 0;
+      if (o.expectedPrompt && promptFound === false && snap.userTurns === 0 && isBareNewChat(page.url())) {
+        const origUrl = page.url();
+        const collectSidebar = async () => page.evaluate(() => {
+          const reserved = /^\/app\/(?:download|settings|extensions|gems|faq|updates|saved-info|scheduled|search)(?:[/?#]|$)/i;
+          const seen = new Set();
+          const normal = [];
+          const pinned = [];
+          const nodes = [...document.querySelectorAll('a[href*="/app/"], a[data-sidebar-conv]')];
+          for (const a of nodes) {
+            const raw = a.getAttribute('href') || '';
+            if (!raw) continue;
+            let abs;
+            try { abs = new URL(raw, location.href).href; } catch { continue; }
+            if (abs.startsWith('https://gemini.google.com/')) {
+              const p = new URL(abs).pathname;
+              if (!/^\/app\/[0-9a-zA-Z_-]{8,}$/.test(p) || reserved.test(p)) continue;
+            } else if (!a.hasAttribute('data-sidebar-conv')) {
+              continue;
+            }
+            if (seen.has(abs)) continue;
+            seen.add(abs);
+            const isPinned = Boolean(a.closest('[data-pinned="true"], .pinned, [aria-label*="Pinned" i], [aria-label*="已固定"], [aria-label*="置顶"]'));
+            (isPinned ? pinned : normal).push(abs);
+          }
+          return [...normal, ...pinned].slice(0, 2);
+        }).catch(() => []);
+        let candidates = [];
+        const sbBudget = Math.min(deps.sidebarWaitMs ?? 4000, o.timeout);
+        const sbDeadline = Date.now() + sbBudget;
+        const menuTriggerRemaining = Math.min(deps.menuTriggerRemainingMs ?? 1800, Math.floor(sbBudget * 0.5));
+        let triedMenu = false;
+        while (Date.now() < sbDeadline) {
+          candidates = (await collectSidebar()).filter(u => o.allowed.test(u));
+          if (candidates.length > 0) break;
+          if (!triedMenu && Date.now() + menuTriggerRemaining >= sbDeadline) {
+            triedMenu = true;
+            await page.evaluate(() => {
+              const btn = document.querySelector('button[data-test-id="side-nav-menu-button"], button[aria-label="Main menu"], button[aria-label="主菜单"], button[aria-label*="菜单" i][aria-expanded="false"], button[aria-label*="menu" i][aria-expanded="false"]');
+              if (btn && !btn.disabled) btn.click();
+            }).catch(() => {});
+          }
+          await sleep(deps.pollIntervalMs ?? 250);
+        }
+        let navigated = false;
+        for (const href of candidates) {
+          sidebarChecked += 1;
+          try {
+            await page.goto(href, { waitUntil: 'domcontentloaded', timeout: o.timeout });
+            navigated = true;
+            await hydrate(true);
+            const candSnap = await takeSnap();
+            if (matchPrompt(candSnap) === true) {
+              snap = candSnap;
+              promptFound = true;
+              recoveredFromSidebar = true;
+              break;
+            }
+          } catch {}
+        }
+        if (!recoveredFromSidebar && navigated && page.url() !== origUrl) {
+          try {
+            await page.goto(origUrl, { waitUntil: 'domcontentloaded', timeout: o.timeout });
+            await hydrate(false);
+          } catch {}
+          snap = await takeSnap();
+          promptFound = matchPrompt(snap);
+        }
+      }
+      await atomicJSON(lastUsedPath, { ts: Date.now(), url: page.url() }).catch(() => {});
+      result.conversationUrl = page.url();
+      if (o.conversation !== undefined && o.conversation !== result.conversationUrl && !(recoveredFromSidebar && isBareNewChat(o.conversation))) {
+        fail('CONVERSATION_MISMATCH');
+      }
+      let controls = [];
+      let images = [];
+      if (snap.replyAfterLastUser) {
+        const mh = await page.evaluateHandle(({ assistant, user }) => {
+          const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none';
+          return [...document.querySelectorAll(assistant)].filter(e => !e.parentElement?.closest(assistant) && !e.closest(user) && visible(e)).at(-1) || null;
+        }, SELECTORS);
+        const mel = mh.asElement();
+        if (mel) {
+          try {
+            const found = await discover(mel, { kind: 'file' }, true);
+            controls = found.rows.controls;
+            images = found.rows.images;
+          } finally {
+            await mel.dispose().catch(() => {});
+          }
+        } else {
+          await mh.dispose().catch(() => {});
+        }
+      }
+      const hasMedia = {
+        image: controls.some(c => c.visible && c.kind === 'image'),
+        file: controls.some(c => c.visible && c.kind === 'file'),
+        video: controls.some(c => c.visible && c.kind === 'video'),
+      };
+      let state = 'STILL_GENERATING';
+      if (promptFound === false) state = 'PROMPT_MISSING';
+      else if (!snap.generating && snap.replyAfterLastUser && (snap.lastReplyText.length > 0 || controls.some(c => c.visible))) state = 'REPLIED';
+      Object.assign(result, {
+        ok: true,
+        code: 'CHECK_OK',
+        state,
+        generating: snap.generating,
+        userTurns: snap.userTurns,
+        modelTurns: snap.modelTurns,
+        promptFound,
+        recoveredFromSidebar,
+        sidebarChecked,
+        lastUserText: snap.lastUserText.slice(0, 400),
+        lastReplyText: snap.lastReplyText,
+        hasMedia,
+        inspect: { controls, images },
+      });
+    } else {
+      browser = await connect(o.cdp);
+      const { context, page } = await selectPage(browser, o, result);
+      const deadline = Date.now() + o.timeout;
+      root = await scope(page, o, deadline);
+      const found = await discover(root, o, !o.inspect);
+      result.inspect = { controls: found.rows.controls, images: found.rows.images };
+      if (o.inspect) {
+        result.ok = true;
+        result.code = 'INSPECT_OK';
+        return result;
+      }
+      if (!found.rows.selected.length) fail('NO_DOWNLOAD_CONTROL');
+      if (page.url() !== result.conversationUrl) fail('CONVERSATION_MISMATCH');
+      await hold(o.hold);
+      await safeDir(o.out);
+      const base = await safeDir(path.join(o.state, 'staging'));
+      stage = path.join(base, lock.id);
+      await safeDir(stage);
+      manifest = { id: lock.id, pid: process.pid, cdp: o.cdp, owned: [], foreign: [] };
+      const record = async (owned, foreign) => {
+        manifest = { ...manifest, owned, foreign };
+        await atomicJSON(path.join(stage, 'manifest.json'), manifest);
+      };
+      await record([], []);
+      pageSession = await context.newCDPSession(page);
+      frameTracker = trackPageFrames(pageSession);
+      await frameTracker.start();
+      const targetId = (await pageSession.send('Target.getTargetInfo')).targetInfo.targetId;
+      session = await browser.newBrowserCDPSession();
+      await atomicJSON(lock.dirty, { pid: process.pid, id: lock.id, cdp: o.cdp, stage });
+      dirtyStarted = true;
+      dlWindow = new DownloadWindow(session, {
+        ownedFrames: frameTracker.ownedFrames,
+        frameNote: frameTracker.note,
+        targetId,
+        stage,
+        limit: o.max,
+        stall: o.stall,
+        deadline,
+        record,
+      });
+      await dlWindow.start();
+      for (const entry of found.rows.selected) {
+        await hold(o.hold);
+        if (page.url() !== result.conversationUrl) fail('CONVERSATION_MISMATCH');
+        const handle = found.handles[entry.index];
+        if (!handle) fail('NO_DOWNLOAD_CONTROL');
+        const d = await dlWindow.take(async () => {
+          if (entry.action === 'export-menu-download') {
+            const menuId = await handle.evaluate((el, r) => {
+              if (!el.isConnected || !r.isConnected || !r.contains(el) || el.disabled) throw Error('Stale export control');
+              const id = el.getAttribute('aria-controls') || null;
+              const existing = id && document.getElementById(id);
+              const isOpen = existing && existing.getClientRects().length > 0 && getComputedStyle(existing).visibility !== 'hidden' && getComputedStyle(existing).display !== 'none';
+              if (!isOpen) el.click();
+              return id;
+            }, root);
+            const menuDeadline = Date.now() + 2500;
+            let clickedItem = false;
+            while (Date.now() < menuDeadline) {
+              clickedItem = await page.evaluate(id => {
+                const visible = e => e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none';
+                const menu = (id && document.getElementById(id)) || [...document.querySelectorAll('gem-menu[role="menu"][data-visible="true"], .cdk-overlay-container [role="menu"]')].find(visible);
+                if (!menu || !visible(menu)) return false;
+                const items = [...menu.querySelectorAll('gem-menu-item[role="menuitem"], [role="menuitem"]')].filter(visible);
+                const dl = items.find(it => it.getAttribute('value') === 'download') || items.find(it => {
+                  const val = (it.getAttribute('value') || '').toLowerCase();
+                  if (val.includes('drive') || val.includes('docs')) return false;
+                  const txt = (it.textContent || '').trim();
+                  if (/drive|docs|云端|雲端/i.test(txt)) return false;
+                  const icon = it.getAttribute('leadingicon') || it.querySelector('mat-icon[fonticon]')?.getAttribute('fonticon') || '';
+                  return icon === 'download' || /^(?:download|下载|下載)(?:\b|$)/i.test(txt);
+                });
+                if (!dl || dl.getAttribute('aria-disabled') === 'true') return false;
+                dl.click();
+                return true;
+              }, menuId || entry.menuId || null);
+              if (clickedItem) break;
+              await sleep(50);
+            }
+            if (!clickedItem) {
+              await page.keyboard?.press('Escape').catch(() => {});
+              fail('NO_DOWNLOAD_CONTROL', 'Export menu download item not found');
+            }
+          } else {
+            await handle.evaluate((el, r) => {
+              if (!el.isConnected || !r.isConnected || !r.contains(el) || el.disabled) throw Error('Stale download control');
+              el.click();
+            }, root);
+          }
+        });
+        if (entry.action === 'export-menu-download') {
+          await page.evaluate(id => {
+            const m = id && document.getElementById(id);
+            if (m && m.getAttribute('data-visible') === 'true') document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+          }, entry.menuId || null).catch(() => {});
+        }
+        if (page.url() !== result.conversationUrl) fail('CONVERSATION_MISMATCH', 'Page changed during official download');
+        validated.push(await validate(d, o.kind, entry.natural, stage));
+      }
+    }
+  } catch (e) {
+    error = e;
+  } finally {
+    if (dirtyStarted) {
+      try {
+        await dlWindow.finish();
+        result.restoredDefault = true;
+        await fs.rm(lock.dirty, { force: true });
+      } catch (e) {
+        result.restoredDefault = false;
+        error = err('DIRTY_STATE_REQUIRES_RESET', 'Failed to restore default: ' + String(e.message).slice(0, 160));
+      }
+      result.foreignDownloads = dlWindow?.foreignLog || [];
+      result.cancelRequests = dlWindow?.cancelRequests || [];
+      if (dlWindow?.cancelError) result.warnings.push({ code: 'CANCEL_RACE_OR_ERROR', message: dlWindow.cancelError });
+      if (result.foreignDownloads.length) result.warnings.push({ code: 'FOREIGN_DOWNLOAD_ISOLATED', count: result.foreignDownloads.length });
+    }
+    if (root) await root.dispose().catch(() => {});
+    if (frameTracker) {
+      frameTracker.stop();
+      result.frameTrace = frameTracker.trace;
+    }
+    if (pageSession) await pageSession.detach().catch(() => {});
+    if (session) await session.detach().catch(() => {});
+    if (browser) await browser.close().catch(() => {});
+    if (!error && o.command === 'fetch' && !o.inspect) {
+      try {
+        for (const v of validated) result.items.push(await archive(v, o.out, result.conversationUrl, o.kind));
+        await atomicJSON(path.join(o.state, 'last-used.json'), { ts: Date.now(), url: result.conversationUrl }).catch(() => {});
+        result.ok = true;
+        result.code = 'FETCH_OK';
+      } catch (e) {
+        error = e;
+      }
+    }
+    if (stage && manifest) {
+      try {
+        if (result.restoredDefault !== false) await cleanupStage(stage, manifest.owned, manifest.foreign, result.warnings);
+      } catch (e) {
+        result.warnings.push({ code: 'STAGING_CLEANUP_FAILED', message: String(e.message) });
+      }
+    }
+    if (lock) await lock.release().catch(e => { result.warnings.push({ code: 'LOCK_CLEANUP_FAILED', message: String(e.message) }); });
+  }
+  if (error) {
+    result.ok = false;
+    result.code = error.code && /^[A-Z][A-Z_]+$/.test(error.code) ? error.code : 'MEDIA_ERROR';
+    result.message = String(error.message).slice(0, 400);
+  }
+  if (result.items.length === 1) Object.assign(result, result.items[0]);
+  else if (result.items.length > 1) result.display_markdown = result.items.map(i => i.display_markdown).join('\n\n');
+  return result;
+}
+
+async function main(argv) {
+  let o;
+  try {
+    o = options(argv);
+  } catch (e) {
+    console.log(JSON.stringify({ ok: false, code: 'PARAMETER_ERROR', message: e.message, conversationUrl: null, restoredDefault: null }));
+    return 2;
+  }
+  let result;
+  try {
+    result = await execute(o);
+  } catch (e) {
+    result = { ok: false, code: 'MEDIA_ERROR', message: String(e.message).slice(0, 400), conversationUrl: null, restoredDefault: null };
+  }
+  console.log(JSON.stringify(result));
+  return result.ok ? 0 : 3;
+}
+
+export { options, execute, DownloadWindow, trackPageFrames, validate, holdStatus, cleanupStage, SELECTORS, getConfig, loadChromium, main };
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = await main(process.argv.slice(2));
+}

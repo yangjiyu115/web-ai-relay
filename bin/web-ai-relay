@@ -1,0 +1,285 @@
+#!/bin/sh
+# web-ai-relay v1 (macOS + Web Gemini) security gatekeeper & CLI wrapper.
+# Built on top of YosefHayim/ai-browser-bridge (MIT).
+set -eu
+
+VERSION="0.1.0"
+
+# Extensible provider allowlist (v1 enables gemini; future phases: chatgpt claude).
+ENABLED_PROVIDERS="gemini"
+
+# Resolve physical script directory (supports symlinks in ~/.local/bin).
+resolve_script_dir() {
+  target="$1"
+  while [ -L "$target" ]; do
+    link=$(readlink "$target")
+    case "$link" in
+      /*) target="$link" ;;
+      *) target="$(dirname "$target")/$link" ;;
+    esac
+  done
+  CDPATH= cd -- "$(dirname "$target")" && pwd
+}
+
+script_dir=$(resolve_script_dir "$0")
+repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
+
+real_home="${HOME:-}"
+root="${WEB_AI_RELAY_HOME:-$real_home/.local/web-ai-relay}"
+port="${WEB_AI_RELAY_PORT:-9333}"
+out_dir="${WEB_AI_RELAY_OUT_DIR:-$real_home/WebAIRelayOutputs}"
+
+case "$port" in
+  ''|*[!0-9]*)
+    echo "web-ai-relay: WEB_AI_RELAY_PORT must be a numeric TCP port (1-65535)." >&2
+    exit 2
+    ;;
+esac
+if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+  echo "web-ai-relay: WEB_AI_RELAY_PORT must be between 1 and 65535." >&2
+  exit 2
+fi
+
+profile="$root/home/.ai-browser-bridge/chrome-profile"
+
+resolve_node() {
+  if [ -n "${WEB_AI_RELAY_NODE:-}" ]; then
+    if [ -x "$WEB_AI_RELAY_NODE" ]; then
+      printf '%s\n' "$WEB_AI_RELAY_NODE"
+      return 0
+    fi
+    echo "web-ai-relay: WEB_AI_RELAY_NODE is not executable: $WEB_AI_RELAY_NODE" >&2
+    exit 1
+  fi
+  if [ -x "$root/runtime/bin/node" ]; then
+    printf '%s\n' "$root/runtime/bin/node"
+    return 0
+  fi
+  found=$(command -v node 2>/dev/null || true)
+  if [ -n "$found" ] && [ -x "$found" ]; then
+    printf '%s\n' "$found"
+    return 0
+  fi
+  echo "web-ai-relay: Node.js (>=24) not found. Set WEB_AI_RELAY_NODE or install Node 24." >&2
+  exit 1
+}
+
+resolve_file() {
+  primary="$1"
+  fallback="$2"
+  if [ -f "$primary" ]; then
+    printf '%s\n' "$primary"
+  else
+    printf '%s\n' "$fallback"
+  fi
+}
+
+is_enabled_provider() {
+  case " $ENABLED_PROVIDERS " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+print_help() {
+  cat <<EOF
+web-ai-relay v$VERSION (macOS + Web Gemini)
+
+Usage:
+  web-ai-relay pilot-open
+  web-ai-relay status | doctor
+  web-ai-relay chrome stop
+  web-ai-relay probe
+  web-ai-relay ask --provider gemini [options] --prompt '<text>'
+  web-ai-relay conversations --provider gemini [--json]
+  web-ai-relay thread --provider gemini [query] [--json]
+  web-ai-relay media fetch --kind image|file|video [--conversation-url <url>] [--json]
+  web-ai-relay media check [--reload | --reload-if-idle <sec>] [--expected-prompt <text>] [--json]
+  web-ai-relay media reset [--json]
+  web-ai-relay --version | --help
+
+Environment variables:
+  WEB_AI_RELAY_HOME     Isolated relay root (default: \$HOME/.local/web-ai-relay)
+  WEB_AI_RELAY_PORT     Loopback CDP port (default: 9333)
+  WEB_AI_RELAY_OUT_DIR  Downloaded media root (default: \$HOME/WebAIRelayOutputs)
+  WEB_AI_RELAY_NODE     Explicit Node.js (>=24) binary path
+EOF
+}
+
+export HOME="$root/home"
+export WEB_AI_RELAY_HOME="$root"
+export WEB_AI_RELAY_PORT="$port"
+export WEB_AI_RELAY_OUT_DIR="$out_dir"
+if [ -d "$root/runtime/bin" ]; then
+  export PATH="$root/runtime/bin:$PATH"
+fi
+
+cli=$(resolve_file "$root/node_modules/ai-browser-bridge/dist/main.mjs" "$repo_root/node_modules/ai-browser-bridge/dist/main.mjs")
+media_cli=$(resolve_file "$root/providers/gemini/gemini-media.mjs" "$repo_root/providers/gemini/gemini-media.mjs")
+probe_cli=$(resolve_file "$root/diagnostics/gemini-dom-probe.mjs" "$repo_root/diagnostics/gemini-dom-probe.mjs")
+
+# Never attach to a debugging listener unless its owner is our isolated Chrome profile.
+check_port() {
+  pids=$(/usr/sbin/lsof -nP "-tiTCP:$port" -sTCP:LISTEN 2>/dev/null || true)
+  for pid in $pids; do
+    args=$(/bin/ps -p "$pid" -o command=)
+    case "$args" in
+      *"Google Chrome"*"--user-data-dir=$profile"*) ;;
+      *)
+        echo "web-ai-relay: port $port belongs to another process; stopped without connecting." >&2
+        exit 1
+        ;;
+    esac
+  done
+}
+
+if [ "$#" -eq 1 ] && { [ "$1" = --version ] || [ "$1" = version ] || [ "$1" = -v ]; }; then
+  node_bin=$(resolve_node)
+  pkg_file=$(resolve_file "$root/node_modules/ai-browser-bridge/package.json" "$repo_root/node_modules/ai-browser-bridge/package.json")
+  if [ -f "$pkg_file" ]; then
+    upstream_ver=$("$node_bin" -p 'require(process.argv[1]).version' "$pkg_file")
+    printf 'web-ai-relay %s (ai-browser-bridge %s)\n' "$VERSION" "$upstream_ver"
+  else
+    printf 'web-ai-relay %s\n' "$VERSION"
+  fi
+  exit 0
+fi
+
+if [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && { [ "$1" = --help ] || [ "$1" = -h ] || [ "$1" = help ]; }; }; then
+  print_help
+  exit 0
+fi
+
+case "${1:-}" in
+  pilot-open)
+    [ "$#" -eq 1 ] || { echo "web-ai-relay: pilot-open takes no extra arguments." >&2; exit 2; }
+    check_port
+    if [ -n "$pids" ]; then
+      echo "Isolated Chrome is already running on port $port; no navigation performed."
+      exit 0
+    fi
+    /bin/mkdir -p -m 700 "$profile"
+    /usr/bin/open -gna "Google Chrome" --args \
+      "--user-data-dir=$profile" \
+      "--remote-debugging-port=$port" \
+      --remote-debugging-address=127.0.0.1 \
+      --no-first-run \
+      --no-default-browser-check \
+      https://gemini.google.com/
+    exit 0
+    ;;
+  doctor|status)
+    [ "$#" -eq 1 ] || { echo "web-ai-relay: only plain doctor/status is enabled." >&2; exit 2; }
+    check_port
+    ;;
+  chrome)
+    [ "$#" -eq 2 ] && [ "$2" = stop ] || { echo "web-ai-relay: only 'chrome stop' is enabled." >&2; exit 2; }
+    check_port
+    ;;
+  probe)
+    [ "$#" -eq 1 ] || { echo "web-ai-relay: probe takes no extra arguments." >&2; exit 2; }
+    check_port
+    [ -n "$pids" ] || { echo "web-ai-relay: open the isolated Chrome with 'web-ai-relay pilot-open' first." >&2; exit 1; }
+    node_bin=$(resolve_node)
+    exec "$node_bin" "$probe_cli"
+    ;;
+  media)
+    shift
+    case "${1:-}" in
+      fetch|reset|check) ;;
+      *) echo "web-ai-relay media: use fetch, reset, or check." >&2; exit 2 ;;
+    esac
+    prev=""
+    for arg in "$@"; do
+      case "$arg" in
+        --cdp-url|--cdp-url=*|--allowed-url-regex|--allowed-url-regex=*)
+          echo "web-ai-relay media: endpoint and URL scope are fixed." >&2
+          exit 2
+          ;;
+        --kind=image|--kind=file|--kind=video) ;;
+        --kind=*)
+          echo "web-ai-relay media: 仅支持 image|file|video（audio 暂未启用）。" >&2
+          exit 2
+          ;;
+      esac
+      if [ "$prev" = --kind ]; then
+        case "$arg" in
+          image|file|video) ;;
+          *)
+            echo "web-ai-relay media: 仅支持 image|file|video（audio 暂未启用）。" >&2
+            exit 2
+            ;;
+        esac
+      fi
+      prev="$arg"
+    done
+    pids=$(check_port && printf '%s' "$pids") || {
+      printf '%s\n' '{"ok":false,"code":"CDP_OWNER_INVALID","conversationUrl":null,"restoredDefault":null}'
+      exit 3
+    }
+    [ -n "$pids" ] || {
+      printf '%s\n' '{"ok":false,"code":"CDP_UNAVAILABLE","conversationUrl":null,"restoredDefault":null}'
+      exit 3
+    }
+    node_bin=$(resolve_node)
+    exec "$node_bin" "$media_cli" "$@" "--cdp-url=http://127.0.0.1:$port"
+    ;;
+  ask|conversations|thread)
+    # Validate flags and provider BEFORE touching lsof/ps/Chrome.
+    provider_ok="no"
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = --provider ]; then
+        if ! is_enabled_provider "$arg"; then
+          echo "web-ai-relay: provider '$arg' is not enabled in v1 (enabled: $ENABLED_PROVIDERS)." >&2
+          exit 2
+        fi
+        provider_ok="yes"
+        prev=""
+        continue
+      fi
+      case "$arg" in
+        --)
+          break
+          ;;
+        --image|--image=*)
+          echo "web-ai-relay: 上游 --image 未经验收且会污染网页菜单，已禁用；请使用 'web-ai-relay media fetch --kind image'。" >&2
+          exit 2
+          ;;
+        --cdp-url|--cdp-url=*|--debug-port|--debug-port=*|--allow-secret-file|--detach|--webhook|--webhook=*|--on-done|--on-done=*)
+          echo "web-ai-relay: disallowed flag ($arg)." >&2
+          exit 2
+          ;;
+        --provider=*)
+          prov="${arg#--provider=}"
+          if ! is_enabled_provider "$prov"; then
+            echo "web-ai-relay: provider '$prov' is not enabled in v1 (enabled: $ENABLED_PROVIDERS)." >&2
+            exit 2
+          fi
+          provider_ok="yes"
+          ;;
+      esac
+      prev="$arg"
+    done
+    [ "$provider_ok" = yes ] || {
+      echo "web-ai-relay: explicitly specify --provider gemini." >&2
+      exit 2
+    }
+    # Require an existing isolated Chrome; never allow upstream auto-launch.
+    check_port
+    [ -n "$pids" ] || {
+      echo "web-ai-relay: open the isolated Chrome with 'web-ai-relay pilot-open', then confirm Gemini sign-in yourself." >&2
+      exit 1
+    }
+    cmd="$1"
+    shift
+    set -- "$cmd" "--cdp-url=http://127.0.0.1:$port" "$@"
+    ;;
+  *)
+    echo "web-ai-relay: supported commands are pilot-open, status, doctor, chrome stop, probe, ask, conversations, thread, media, --version, --help." >&2
+    exit 2
+    ;;
+esac
+
+node_bin=$(resolve_node)
+exec "$node_bin" "$cli" "$@"

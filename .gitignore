@@ -1,0 +1,10 @@
+node_modules/
+.DS_Store
+*.log
+.env
+.env.*
+chrome-profile/
+state/
+backups/
+runtime/
+npm-cache/
