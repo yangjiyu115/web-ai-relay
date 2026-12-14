@@ -15,6 +15,10 @@ Run `node scripts/apply-patches.mjs` (or `npm run apply-patches`) after `npm ins
    - Adds `findOpenGeminiReadPage()` so `conversations` and `thread` read from the sole open Gemini tab without opening, focusing, or mutating `lastPage`.
 3. **`main-gemini-model-out.patch`** (`dist/main.mjs`)
    - Surfaces `model`, `modelBefore`, `modelAfter`, and `modelConfirmed` in Gemini `--json` / `--out` output and documents Gemini Thinking level in `--reasoning` help text.
+4. **`gemini-attempt-hooks.patch`** (`dist/reply-listener-BUDa3EYt.mjs`)
+   - Guards relay requests before dispatching to the hold and passes an attempt ID for the read-only snapshot on the selected page before send.
+5. **`main-relay-guard-exit.patch`** (`dist/main.mjs`)
+   - Reports relay guard refusals with exit code `4`.
 
 ## Superseded Baseline Reference
 

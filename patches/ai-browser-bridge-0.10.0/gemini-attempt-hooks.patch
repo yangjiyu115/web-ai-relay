@@ -1,0 +1,47 @@
+--- a/dist/reply-listener-BUDa3EYt.mjs
++++ b/dist/reply-listener-BUDa3EYt.mjs
+@@ -9873,7 +9873,7 @@
+ 	}
+ }
+ // src/chat/ask-site.ts
+-async function askSite(askServices, askRequest, target) {
++async function askSite(askServices, askRequest, target, relayAttemptId) {
+ 	if (askServices.provider.id == "chatgpt") throw new Error("Use chatgpt, claude, gemini, grok, perplexity, deepseek, duck, or arena.");
+ 	const label = askServices.provider.label;
+ 	refuseBrowserAskTarget(label, askServices.provider.id, target);
+@@ -9940,6 +9940,10 @@
+ 		(!geminiModel || mode.split(" ")[0] === geminiModel) &&
+ 		(!geminiReasoning || mode.endsWith(" " + geminiReasoning)),
+ 		"Could not confirm Gemini model and Thinking level before sending. No prompt sent.") : undefined;
++	if (isGemini && relayAttemptId) {
++		const { recordGeminiBaseline } = await import("../../../providers/gemini/gemini-media.mjs");
++		await recordGeminiBaseline(page, relayAttemptId);
++	}
+ 	await askServices.provider.sendPrompt(page, askRequest.prompt);
+ 	var timeoutMs = 3e5;
+ 	if (askRequest.timeoutMs != null) timeoutMs = askRequest.timeoutMs;
+@@ -10148,7 +10152,7 @@
+ 			return await askSite({
+ 				browser,
+ 				provider
+-			}, ask, call.ask.target);
++			}, ask, call.ask.target, call.ask.limits.relayAttemptId);
+ 		}
+ 		if (call.ask.limits.detach == true) return await sendDetachedChatGptPrompt({
+ 			browser,
+@@ -10395,9 +10399,15 @@
+ 	if (separateTab != null && typeof separateTab != "boolean") throw new Error("Chrome hold received an ask it could not read.");
+ 	if (separateTab == true && startNew == false) throw new Error("Chrome hold received a separate-tab ask for an open chat.");
+ 	if (separateTab == true) heldAsk.limits.separateTab = true;
++	const relayAttemptId = pickOptionalString(limits, "relayAttemptId");
++	if (relayAttemptId != null) heldAsk.limits.relayAttemptId = relayAttemptId;
+ 	return heldAsk;
+ }
+ async function askThroughChromeHold(request, listener, provider) {
++	if (provider === "gemini" && process.env.WEB_AI_RELAY_GUARD === "1") {
++		const { guardGeminiAsk } = await import("../../../providers/gemini/gemini-media.mjs");
++		request.limits.relayAttemptId = await guardGeminiAsk(request);
++	}
+ 	const address = {};
+ 	if (request.limits.cdpUrl != null) address.cdpUrl = request.limits.cdpUrl;
+ 	if (request.limits.debugPort != null) address.debugPort = request.limits.debugPort;

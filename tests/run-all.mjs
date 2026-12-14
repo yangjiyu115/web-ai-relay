@@ -9,6 +9,7 @@ const TESTS = [
   'wrapper-gate.test.mjs',
   'media-cdp.test.mjs',
   'sidebar-recovery.test.mjs',
+  'anti-double-send.test.mjs',
   'installer-and-skill.test.mjs',
 ];
 

@@ -66,6 +66,9 @@ echo "open $*" >> "$TRACE_FILE"
     fakeNode,
     `#!/bin/sh
 echo "node" >> "$TRACE_FILE"
+if [ "\${WEB_AI_RELAY_GUARD:-}" = 1 ]; then
+  echo "ask-guard" >> "$TRACE_FILE"
+fi
 if [ "$1" = "-p" ]; then
   echo "0.10.0"
   exit 0
@@ -109,12 +112,12 @@ printf '%s\\n' "$@"
   // 1. Help & Version
   const helpRes = await runWrapper(['--help']);
   assert.equal(helpRes.rc, 0);
-  assert.match(helpRes.stdout, /web-ai-relay v0\.1\.0/);
+  assert.match(helpRes.stdout, /web-ai-relay v0\.1\.1/);
   assert.equal(helpRes.trace, '');
 
   const verRes = await runWrapper(['--version']);
   assert.equal(verRes.rc, 0);
-  assert.match(verRes.stdout, /web-ai-relay 0\.1\.0 \(ai-browser-bridge 0\.10\.0\)/);
+  assert.match(verRes.stdout, /web-ai-relay 0\.1\.1 \(ai-browser-bridge 0\.10\.0\)/);
 
   // 2. Blocked flags rejected BEFORE lsof/ps/node
   const blockedFlagCases = [
@@ -168,7 +171,7 @@ printf '%s\\n' "$@"
   assert.equal(askLines[1], 'ask');
   assert.equal(askLines[2], '--cdp-url=http://127.0.0.1:9333');
   assert.ok(askLines.includes('--image'));
-  assert.match(askRes.trace, /^lsof .*\nps .*\nnode\n$/);
+  assert.match(askRes.trace, /^lsof .*\nps .*\nnode\nask-guard\n$/);
 
   const convRes = await runWrapper(['conversations', '--provider=gemini', '--json'], { WEB_AI_RELAY_PORT: '9444' });
   assert.equal(convRes.rc, 0);
@@ -184,6 +187,7 @@ printf '%s\\n' "$@"
     ['media', 'fetch', '--kind=file', '--inspect-only'],
     ['media', 'fetch', '--kind', 'video', '--json'],
     ['media', 'check', '--reload-if-idle', '60', '--json'],
+    ['media', 'submit-draft', '--json'],
     ['media', 'reset', '--json'],
   ]) {
     const r = await runWrapper(args);

@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// Gemini official media downloader, 3-state timeout checker, 60s idle warmup,
-// and bare-/app sidebar auto-recovery module for web-ai-relay (v1 macOS).
+// Gemini official media downloader, idle warmup, and timeout recovery.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -8,11 +7,17 @@ import { homedir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
+import {
+  absenceProof, baselineFields, boundIndex, checkPage, conversationId, draftMatches, freshId, matchesPrompt,
+  promptHash, readGeminiDOM, urlGate,
+} from './gemini-recovery.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(MODULE_DIR, '..', '..');
 const DEFAULT_REGEX = '^https://gemini\\.google\\.com/app(?:[/?#]|$)';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RETRY_WINDOW_MS = 30 * 60 * 1000;
+const SNAPSHOT_TIMEOUT_MS = 2000;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const run = (cmd, args, timeout = 20000) =>
   execFileSync(cmd, args, { encoding: 'utf8', timeout, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -102,10 +107,22 @@ const SELECTORS = Object.freeze({
   videoRegion: 'video, generated-video, .generated-video, .video-container, [data-video-item]',
 });
 
+const OBSERVATION = Object.freeze({
+  user: SELECTORS.user, assistant: SELECTORS.assistant, generating: SELECTORS.generating,
+  fileRegion: SELECTORS.fileRegion, videoRegion: SELECTORS.videoRegion,
+  editor: 'rich-textarea .ql-editor, [role="textbox"][contenteditable="true"], div.ql-editor[contenteditable="true"], textarea',
+  composer: 'input-container, .input-area-container, .input-area, .text-input-field, rich-textarea, [data-test-id="composer"], [data-test-id="input-container"]',
+  draftAttachment: 'uploaded-file, uploaded-file-preview, file-preview, file-preview-container, .uploaded-file, .file-preview, .image-preview, .attachment-chip, [data-test-id*="attachment-preview"], [data-test-id*="file-preview"], [data-test-id="uploaded-file"], button[aria-label^="Remove file" i], button[aria-label^="Remove attachment" i], button[aria-label^="Remove image" i], button[aria-label^="移除文件"], button[aria-label^="移除附件"], button[aria-label^="移除图片"]',
+  uploadProgress: 'upload-spinner, [role="progressbar"], uploaded-file[aria-busy="true"], [data-uploading="true"]',
+  sendButton: 'gem-icon-button.send-button.has-input button:not([disabled]):not([aria-disabled="true"])',
+  historyDisabled: '[data-history-disabled="true"], [data-test-id="history-disabled"], [data-test-id="temporary-chat-indicator"]',
+  emptyHistory: '[data-test-id="empty-conversation-list"], [data-test-id="no-recent-chats"], [data-sidebar-empty="true"]',
+});
+
 function options(argv, env = process.env) {
   const cfg = getConfig(env);
   const command = argv[0];
-  if (!['fetch', 'reset', 'check'].includes(command)) fail('PARAMETER_ERROR', 'Expected fetch, reset, or check');
+  if (!['fetch', 'reset', 'check', 'submit-draft'].includes(command)) fail('PARAMETER_ERROR', 'Expected fetch, reset, check, or submit-draft');
   let values;
   try {
     ({ values } = parseArgs({
@@ -143,6 +160,9 @@ function options(argv, env = process.env) {
   if (command === 'check' && ['kind', 'out-dir', 'stall-timeout', 'max-bytes', 'inspect-only'].some(k => k in values)) {
     fail('PARAMETER_ERROR', 'check accepts conversation-url, reload, reload-if-idle, expected-prompt, timeout, endpoint, state, hold and json only');
   }
+  if (command === 'submit-draft' && ['kind', 'out-dir', 'stall-timeout', 'max-bytes', 'inspect-only', 'reload', 'reload-if-idle'].some(k => k in values)) {
+    fail('PARAMETER_ERROR', 'submit-draft accepts conversation-url, expected-prompt, timeout, endpoint, state, hold and json only');
+  }
   const cdp = values['cdp-url'] || cfg.defaultCdp;
   const regex = values['allowed-url-regex'] || DEFAULT_REGEX;
   let url;
@@ -167,7 +187,7 @@ function options(argv, env = process.env) {
     if (!Number.isSafeInteger(n) || n < 1 || n > max) fail('PARAMETER_ERROR', 'Invalid --' + key);
     return n;
   };
-  const timeoutDef = command === 'check' ? 30000 : kind === 'video' ? 600000 : kind === 'image' ? 180000 : 120000;
+  const timeoutDef = command === 'check' || command === 'submit-draft' ? 30000 : kind === 'video' ? 600000 : kind === 'image' ? 180000 : 120000;
   const timeoutMax = kind === 'video' ? 1200000 : 300000;
   const stallDef = kind === 'video' ? 90000 : 60000;
   const maxDef = kind === 'video' ? 256 * 1024 * 1024 : kind === 'image' ? 64 * 1024 * 1024 : 200 * 1024 * 1024;
@@ -230,7 +250,7 @@ async function lease(o) {
     try { await h.writeFile(JSON.stringify({ pid: process.pid, id, cdp: o.cdp }) + '\n'); }
     finally { await h.close(); }
   }
-  if (o.command === 'fetch' || o.command === 'check') {
+  if (o.command !== 'reset') {
     if (o.command === 'fetch' && await exists(dirty)) fail('DIRTY_STATE_REQUIRES_RESET');
     if (await exists(guard)) fail('MEDIA_BUSY', 'Reset guard exists');
   } else {
@@ -271,15 +291,261 @@ async function lease(o) {
   };
 }
 
-async function selectPage(browser, o, result) {
-  const candidates = browser.contexts().flatMap(c =>
-    c.pages().filter(p => !p.isClosed() && o.allowed.test(p.url())).map(p => ({ c, p }))
-  );
+async function selectPage(browser, o, result, checking = false) {
+  const pages = browser.contexts().flatMap(c => c.pages().filter(p => !p.isClosed()).map(p => ({ c, p })));
+  const candidates = pages.filter(({ p }) => o.allowed.test(p.url()));
+  if (checking && candidates.length === 0) {
+    candidates.push(...pages.filter(({ p }) => urlGate(p.url()) || /^https:\/\/gemini\.google\.com\/(?:[?#]|$)/.test(p.url())));
+  }
   if (candidates.length !== 1) fail('TAB_COUNT_INVALID', 'Expected exactly one matching tab, found ' + candidates.length);
   const { c, p } = candidates[0];
   result.conversationUrl = p.url();
-  if (o.conversation !== undefined && o.conversation !== p.url()) fail('CONVERSATION_MISMATCH');
+  if (!checking && o.conversation !== undefined && o.conversation !== p.url()) fail('CONVERSATION_MISMATCH');
   return { context: c, page: p };
+}
+
+async function readAttempts(o) {
+  try {
+    const data = await readJSON(path.join(o.state, 'gemini-attempts.json'));
+    if (data.version !== 1 || !Array.isArray(data.attempts) || !data.active) fail('ATTEMPT_STATE_INVALID');
+    return data;
+  } catch (e) {
+    if (e.code === 'ENOENT') return { version: 1, active: {}, attempts: [] };
+    fail('ATTEMPT_STATE_INVALID', 'Gemini attempt state could not be read');
+  }
+}
+
+// Only short filesystem transactions hold this lock. A contended or abandoned
+// lock fails closed; a process never removes another process's lock.
+async function editAttempts(o, edit) {
+  await safeDir(o.state);
+  const file = path.join(o.state, 'gemini-attempts.lock');
+  const end = Date.now() + 1000;
+  let lock;
+  while (!lock) {
+    try { lock = await fs.open(file, 'wx', 0o600); }
+    catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      if (Date.now() >= end) fail('ATTEMPT_STATE_BUSY');
+      await sleep(20);
+    }
+  }
+  try {
+    await lock.writeFile(JSON.stringify({ pid: process.pid }) + '\n');
+    const data = await readAttempts(o);
+    const result = edit(data);
+    await atomicJSON(path.join(o.state, 'gemini-attempts.json'), data);
+    return result;
+  } finally {
+    await lock.close();
+    await fs.unlink(file);
+  }
+}
+
+const recentAttempt = a => Date.now() - (a.resendAt || a.ts) <= RETRY_WINDOW_MS;
+const attemptFor = (o, a) => a.cdp === o.cdp && recentAttempt(a);
+
+async function selectAttempt(o, currentUrl) {
+  const data = await readAttempts(o);
+  let candidates = data.attempts.filter(a => attemptFor(o, a));
+  const active = candidates.find(a => a.attemptId === data.active[o.cdp]);
+  if (o.conversation) {
+    const id = conversationId(o.conversation);
+    candidates = candidates.filter(a => a.preUrl === o.conversation || (id && [a.preConversationId, a.observedConversationId].includes(id)));
+    if (active?.baselineCaptured && active.isNew && !active.observedConversationId && o.conversation === currentUrl && freshId(active, id) && !candidates.includes(active)) {
+      candidates.push(active);
+    }
+  }
+  if (o.expectedPrompt) {
+    const hash = promptHash(o.expectedPrompt);
+    const exact = candidates.filter(a => a.promptHash === hash);
+    candidates = exact.length ? exact : candidates.filter(a => matchesPrompt(o.expectedPrompt, [a.prompt], true));
+    if (candidates.length > 1) fail('AMBIGUOUS_ATTEMPT', 'Expected prompt matches more than one recent attempt');
+    return candidates[0] || null;
+  }
+  return candidates.find(a => a.attemptId === data.active[o.cdp]) || (o.conversation ? candidates.at(-1) : null);
+}
+
+async function updateAttempt(o, attempt, patch, activate = false) {
+  return editAttempts(o, data => {
+    const current = data.attempts.find(a => a.attemptId === attempt.attemptId && a.cdp === o.cdp);
+    if (!current || current.resendCount !== attempt.resendCount) fail('ATTEMPT_CHANGED');
+    const confirmed = current.serverConfirmed || patch.serverConfirmed === true;
+    const observed = current.observedConversationId || patch.observedConversationId || null;
+    Object.assign(current, patch, { serverConfirmed: confirmed, observedConversationId: observed });
+    if (confirmed || observed) current.dropVerified = null;
+    if (activate) data.active[o.cdp] = current.attemptId;
+    return current;
+  });
+}
+
+const defaultConnect = async (endpoint, timeout = 10000) => {
+  const chromium = await loadChromium();
+  return chromium.connectOverCDP(endpoint, { isLocal: true, noDefaults: true, timeout });
+};
+
+async function bounded(work, ms) {
+  let timer;
+  try {
+    return await Promise.race([work, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(err('SNAPSHOT_TIMEOUT')), ms);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+async function snapshot(page, extra = {}) {
+  const url = page.url();
+  const gate = urlGate(url);
+  if (gate) return { url, gate };
+  return bounded(page.evaluate(readGeminiDOM, { ...OBSERVATION, ...extra }), SNAPSHOT_TIMEOUT_MS);
+}
+
+async function requireIdle(hold, sock) {
+  if ((await hold(sock))?.active > 0) fail('HOLD_BUSY', 'Hold has active clients');
+}
+
+function canReserve(a) {
+  if (!a) fail('ATTEMPT_CHANGED');
+  if (a.serverConfirmed) fail('ALREADY_SERVER_CONFIRMED');
+  if (a.resendCount >= 1) fail('RESEND_LIMIT_REACHED');
+  if (a.isNew && a.observedConversationId) fail('OBSERVED_CONVERSATION_EXISTS');
+}
+
+async function reserveResend(o, attempt, proof, forDraft = false) {
+  return editAttempts(o, data => {
+    const a = data.attempts.find(r => r.attemptId === attempt.attemptId && attemptFor(o, r));
+    canReserve(a);
+    if (!proof || (!forDraft && a.dropVerified !== proof)) fail('RESEND_NOT_VERIFIED');
+    Object.assign(a, {
+      resendCount: 1, resendAt: Date.now(), resendProof: proof, dropVerified: null,
+      reloadedAfterSend: false, lastProgressHash: null, stagnantChecks: 0,
+    });
+    data.active[o.cdp] = a.attemptId;
+    return a;
+  });
+}
+
+async function observeConversation(o, a, s) {
+  const id = conversationId(s.url);
+  if (a.baselineCaptured && a.isNew && !a.observedConversationId && freshId(a, id)) {
+    return updateAttempt(o, a, { observedConversationId: id });
+  }
+  return a;
+}
+
+function guardError(e, conversationUrl) {
+  const code = String(e.code || 'RESEND_NOT_VERIFIED');
+  // Upstream transports the message of a hold error verbatim. Keep prompts,
+  // draft text, and filesystem paths out of that diagnostic.
+  return err(code, JSON.stringify({ ok: false, code: `RELAY_${/^[A-Z_]+$/.test(code) ? code : 'ATTEMPT_STATE_ERROR'}`, conversationUrl }));
+}
+
+// The CLI wrapper enables this at the hold-client boundary, after the upstream
+// parser has resolved the actual prompt (including positional/interactive input).
+async function guardGeminiAsk(request, deps = {}) {
+  const { prompt, limits, target } = request;
+  let url = null;
+  try {
+    const o = options(['check', `--cdp-url=${limits.cdpUrl}`]);
+    const hash = promptHash(prompt);
+    const intent = createHash('sha256').update(JSON.stringify([limits.startNew, limits.conversationId, target])).digest('hex');
+    const { attempt, fresh } = await editAttempts(o, data => {
+      data.attempts = data.attempts.filter(recentAttempt);
+      const earlier = data.attempts.find(a => a.cdp === o.cdp && a.promptHash === hash);
+      if (earlier) return { attempt: earlier, fresh: false };
+      const a = {
+        attemptId: randomUUID(), cdp: o.cdp, promptHash: hash, prompt, intent, ts: Date.now(), isNew: limits.startNew,
+        preUrl: null, preConversationId: null, prevLastUserText: null, sidebarBaseline: [],
+        baselineCaptured: false, observedConversationId: null, serverConfirmed: false, resendCount: 0,
+        lastProgressHash: null, stagnantChecks: 0, reloadCount: 0, reloadedAfterSend: false, dropVerified: null,
+      };
+      data.attempts.push(a);
+      if (!data.attempts.some(r => r.attemptId === data.active[o.cdp])) data.active[o.cdp] = a.attemptId;
+      return { attempt: a, fresh: true };
+    });
+    if (fresh) return attempt.attemptId;
+    url = attempt.observedConversationId ? `https://gemini.google.com/app/${attempt.observedConversationId}` : attempt.preUrl;
+    canReserve(attempt);
+    if (prompt !== attempt.prompt) fail('RESEND_PROMPT_MISMATCH');
+    if (intent !== attempt.intent) fail('RESEND_CONTEXT_MISMATCH');
+    if (!attempt.dropVerified) fail('RESEND_NOT_VERIFIED');
+    const lock = await lease(o);
+    let browser;
+    try {
+      await requireIdle(deps.hold || holdStatus, o.hold);
+      browser = await (deps.connect || defaultConnect)(o.cdp, SNAPSHOT_TIMEOUT_MS);
+      const { page } = await selectPage(browser, o, {}, true);
+      const s = await snapshot(page);
+      url = s.url;
+      const a = await observeConversation(o, attempt, s);
+      const index = s.gate ? -2 : boundIndex(a, s);
+      if (index >= 0 && a.reloadedAfterSend && (!a.isNew || a.observedConversationId === conversationId(s.url) && !!a.observedConversationId)) {
+        await updateAttempt(o, a, { serverConfirmed: true, observedTurnKey: s.turns[index].key });
+        fail('ALREADY_SERVER_CONFIRMED');
+      }
+      canReserve(a);
+      const proof = s.gate ? null : absenceProof(a, s);
+      if (!proof || proof !== a.dropVerified) {
+        await updateAttempt(o, a, { dropVerified: null });
+        fail(s.gate || 'RESEND_NOT_VERIFIED');
+      }
+      return (await reserveResend(o, a, proof)).attemptId;
+    } finally {
+      if (browser) await browser.close().catch(() => {});
+      await lock.release();
+    }
+  } catch (e) { throw guardError(e, url); }
+}
+
+// Run against the exact page the hold already selected. Snapshot failures for
+// a first send leave a reservation but no baseline, so verification fails
+// closed without changing the upstream send behavior.
+async function recordGeminiBaseline(page, attemptId) {
+  const cfg = getConfig();
+  const o = options(['check', `--cdp-url=${cfg.defaultCdp}`]);
+  let url = page.url();
+  try {
+    const a = (await readAttempts(o)).attempts.find(r => r.attemptId === attemptId && r.cdp === o.cdp);
+    if (!a) fail('ATTEMPT_CHANGED');
+    const s = await snapshot(page, { baseline: true }).catch(() => null);
+    url = s?.url || url;
+    if (a.resendCount > 0) {
+      const updated = s ? await observeConversation(o, a, s) : a;
+      if (updated.serverConfirmed) fail('ALREADY_SERVER_CONFIRMED');
+      if (updated.observedConversationId) fail('OBSERVED_CONVERSATION_EXISTS');
+      if (s?.gate) fail(s.gate);
+      if (!s || s.drafts.length || absenceProof(updated, s, { draft: true }) !== updated.resendProof) fail('RESEND_NOT_VERIFIED');
+    } else {
+      const baseline = s?.editorReady && !s.gate && o.allowed.test(s.url) ? baselineFields(s, a.isNew) : {};
+      await updateAttempt(o, a, baseline, true);
+    }
+    await atomicJSON(path.join(o.state, 'last-used.json'), { ts: Date.now(), url }).catch(() => {});
+  } catch (e) { throw guardError(e, url); }
+}
+
+async function submitDraft(page, o, result, attempt, deps) {
+  const initial = await snapshot(page);
+  result.conversationUrl = initial.url;
+  if (initial.gate) fail(initial.gate);
+  if (o.conversation !== undefined && o.conversation !== initial.url) fail('CONVERSATION_MISMATCH');
+  if (attempt) attempt = await observeConversation(o, attempt, initial);
+  canReserve(attempt);
+  if (!draftMatches(attempt, initial)) fail('DRAFT_NOT_VERIFIED');
+  const stabilityMs = deps.stableMs ?? 2500;
+  if (o.timeout <= stabilityMs) fail('STABILITY_CHECK_TIMED_OUT');
+  await (deps.sleep || sleep)(stabilityMs);
+  const final = await snapshot(page);
+  result.conversationUrl = final.url;
+  attempt = await observeConversation(o, attempt, final);
+  canReserve(attempt);
+  if (final.gate) fail(final.gate);
+  const proof = absenceProof(attempt, final, { draft: true });
+  if (!draftMatches(attempt, final) || proof !== absenceProof(attempt, initial, { draft: true }) || final.draftProof !== initial.draftProof) fail('DRAFT_NOT_VERIFIED');
+  await requireIdle(deps.hold || holdStatus, o.hold);
+  await reserveResend(o, attempt, proof, true);
+  const submitted = await snapshot(page, { submitProof: final.draftProof });
+  if (submitted !== true) fail(submitted?.gate || 'DRAFT_CHANGED_OR_SEND_UNAVAILABLE');
+  Object.assign(result, { ok: true, code: 'DRAFT_SUBMITTED', state: 'STILL_GENERATING', attemptId: attempt.attemptId, resendCount: 1, safeToResend: false });
 }
 
 async function scope(page, o, deadline) {
@@ -816,17 +1082,16 @@ async function archive(v, out, url, kind) {
 
 async function execute(o, deps = {}) {
   const result = { ok: false, code: null, conversationUrl: null, restoredDefault: null, items: [], warnings: [], foreignDownloads: [] };
-  const connect = deps.connect || (async endpoint => {
-    const chromium = await loadChromium();
-    return chromium.connectOverCDP(endpoint, { isLocal: true, noDefaults: true, timeout: 10000 });
-  });
+  const checking = o.command === 'check' || o.command === 'submit-draft';
+  if (checking) Object.assign(result, { reloaded: false, skippedReloadReason: null, safeToResend: false });
+  const connect = deps.connect || defaultConnect;
   const hold = deps.hold || holdStatus;
   let lock, browser, session, pageSession, stage, dlWindow, frameTracker, root, manifest, dirtyStarted = false;
   const validated = [];
   let error = null;
   try {
     lock = await lease(o);
-    await hold(o.hold);
+    await requireIdle(hold, o.hold);
     if (o.command === 'reset') {
       if (await exists(lock.dirty)) {
         let mark;
@@ -861,208 +1126,36 @@ async function execute(o, deps = {}) {
       await fs.rm(lock.dirty, { force: true });
       result.ok = true;
       result.code = 'RESET_OK';
-    } else if (o.command === 'check') {
+    } else if (checking) {
       browser = await connect(o.cdp);
-      const { page } = await selectPage(browser, o, result);
-      const hasConvId = u => /\/app\/[0-9a-zA-Z_-]{8,}(?:[/?#]|$)/.test(String(u || ''));
-      const isBareNewChat = u => {
-        const s = String(u || '');
-        if (/^https:\/\/gemini\.google\.com\/app\/?(?:[?#].*)?$/.test(s)) return true;
-        return s.startsWith('file://') && !hasConvId(s);
-      };
-      const hydrate = async needTurns => {
-        const hydrateMax = needTurns ? 12000 : 8000;
-        const hDeadline = Date.now() + Math.min(hydrateMax, o.timeout);
-        while (Date.now() < hDeadline) {
-          const ready = await page.evaluate(({ assistant, user, needTurns: nt }) => {
-            const hasEditor = Boolean(document.querySelector('rich-textarea .ql-editor, [role="textbox"][contenteditable="true"], textarea'));
-            const hasTurns = document.querySelectorAll(user).length > 0 || document.querySelectorAll(assistant).length > 0;
-            return nt ? (hasTurns && hasEditor) : hasEditor;
-          }, { assistant: SELECTORS.assistant, user: SELECTORS.user, needTurns }).catch(() => false);
-          if (ready) {
-            await sleep(deps.hydrateSettleMs ?? 1800);
-            break;
-          }
-          await sleep(deps.pollIntervalMs ?? 250);
-        }
-      };
-      const takeSnap = async () => page.evaluate(({ assistant, user, generating }) => {
-        const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none';
-        const isGen = [...document.querySelectorAll(generating)].some(visible);
-        const users = [...document.querySelectorAll(user)].filter(e => !e.parentElement?.closest(user) && visible(e));
-        const models = [...document.querySelectorAll(assistant)].filter(e => !e.parentElement?.closest(assistant) && !e.closest(user) && visible(e));
-        const cleanUser = t => String(t || '').replace(/^\s*You said\s*/i, '').trim();
-        const cleanModel = t => String(t || '').replace(/^\s*Gemini said\s*\n?/i, '').replace(/\n?\s*0:00\s*\/\s*0:00\s*$/, '').trim();
-        const userTexts = users.map(e => cleanUser(e.innerText || e.textContent || ''));
-        const lastUser = users.at(-1) || null;
-        const lastModel = models.at(-1) || null;
-        const replyAfterLastUser = Boolean(lastModel && (!lastUser || Boolean(lastUser.compareDocumentPosition(lastModel) & Node.DOCUMENT_POSITION_FOLLOWING)));
-        const lastReplyText = replyAfterLastUser ? cleanModel(lastModel.innerText || lastModel.textContent || '') : '';
-        return {
-          generating: isGen,
-          userTurns: users.length,
-          modelTurns: models.length,
-          lastUserText: userTexts.at(-1) || '',
-          recentUserTexts: userTexts.slice(-2),
-          replyAfterLastUser,
-          lastReplyText,
-        };
-      }, SELECTORS);
-      const lastUsedPath = path.join(o.state, 'last-used.json');
-      let lastTs = null;
-      try {
-        const u = await readJSON(lastUsedPath);
-        if (Number.isFinite(u?.ts)) lastTs = u.ts;
-      } catch {}
-      const idleSeconds = lastTs === null ? null : Math.max(0, Math.floor((Date.now() - lastTs) / 1000));
-      let shouldReload = o.reload;
-      let skippedReloadReason = null;
-      if (!shouldReload && o.reloadIfIdle !== null && (idleSeconds === null || idleSeconds >= o.reloadIfIdle)) {
-        const pre = await page.evaluate(({ generating }) => {
-          const visible = e => e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none';
-          const isGen = [...document.querySelectorAll(generating)].some(visible);
-          const editor = document.querySelector('rich-textarea .ql-editor, [role="textbox"][contenteditable="true"], textarea');
-          const draft = (editor?.innerText || editor?.value || '').trim();
-          return { isGen, hasDraft: draft.length > 0 };
-        }, SELECTORS).catch(() => ({ isGen: false, hasDraft: false }));
-        if (pre.isGen) skippedReloadReason = 'generating';
-        else if (pre.hasDraft) skippedReloadReason = 'draft_present';
-        else shouldReload = true;
+      const { page } = await selectPage(browser, o, result, true);
+      const warmup = o.reloadIfIdle !== null && !o.expectedPrompt && !o.conversation && !o.reload;
+      const attempt = warmup ? null : await selectAttempt(o, page.url());
+      if (o.command === 'submit-draft') {
+        await submitDraft(page, o, result, attempt, deps);
+      } else {
+        const lastUsedPath = path.join(o.state, 'last-used.json');
+        const last = await readJSON(lastUsedPath).catch(() => null);
+        result.idleSeconds = Number.isFinite(last?.ts) ? Math.max(0, Math.floor((Date.now() - last.ts) / 1000)) : null;
+        const idleReload = o.reloadIfIdle !== null && (result.idleSeconds === null || result.idleSeconds >= o.reloadIfIdle);
+        const checked = await checkPage(page, { ...o, idleReload }, result, {
+          attempt, read: snapshot, save: (a, patch) => updateAttempt(o, a, patch),
+          beforeNavigate: () => requireIdle(hold, o.hold),
+          wait: deps.sleep || sleep, now: deps.now || Date.now,
+          hydrateMs: deps.hydrateMs, stableMs: deps.stableMs, pollMs: deps.pollIntervalMs,
+          inspect: async (p, s, index) => {
+            const handle = await p.evaluateHandle(readGeminiDOM, { ...OBSERVATION, replyFor: { historyKey: s.historyKey, index } });
+            try {
+              const element = handle.asElement();
+              if (!element) return { controls: [], images: [] };
+              const { rows } = await discover(element, { kind: 'file' }, false);
+              return { controls: rows.controls, images: rows.images };
+            } finally { await handle.dispose().catch(() => {}); }
+          },
+        });
+        Object.assign(result, checked);
+        if (result.ok) await atomicJSON(lastUsedPath, { ts: Date.now(), url: result.conversationUrl }).catch(() => {});
       }
-      result.reloaded = false;
-      result.idleSeconds = idleSeconds;
-      result.skippedReloadReason = skippedReloadReason;
-      if (shouldReload) {
-        await page.reload({ waitUntil: 'domcontentloaded', timeout: o.timeout });
-        result.reloaded = true;
-        await hydrate(hasConvId(page.url()));
-      }
-      let snap = await takeSnap();
-      const norm = s => String(s || '').replace(/\s+/g, '').toLowerCase();
-      const matchPrompt = s => {
-        if (!o.expectedPrompt) return null;
-        const needle = norm(o.expectedPrompt).slice(0, 30);
-        return Boolean(needle && s.recentUserTexts.some(t => norm(t).includes(needle)));
-      };
-      let promptFound = matchPrompt(snap);
-      let recoveredFromSidebar = false;
-      let sidebarChecked = 0;
-      if (o.expectedPrompt && promptFound === false && snap.userTurns === 0 && isBareNewChat(page.url())) {
-        const origUrl = page.url();
-        const collectSidebar = async () => page.evaluate(() => {
-          const reserved = /^\/app\/(?:download|settings|extensions|gems|faq|updates|saved-info|scheduled|search)(?:[/?#]|$)/i;
-          const seen = new Set();
-          const normal = [];
-          const pinned = [];
-          const nodes = [...document.querySelectorAll('a[href*="/app/"], a[data-sidebar-conv]')];
-          for (const a of nodes) {
-            const raw = a.getAttribute('href') || '';
-            if (!raw) continue;
-            let abs;
-            try { abs = new URL(raw, location.href).href; } catch { continue; }
-            if (abs.startsWith('https://gemini.google.com/')) {
-              const p = new URL(abs).pathname;
-              if (!/^\/app\/[0-9a-zA-Z_-]{8,}$/.test(p) || reserved.test(p)) continue;
-            } else if (!a.hasAttribute('data-sidebar-conv')) {
-              continue;
-            }
-            if (seen.has(abs)) continue;
-            seen.add(abs);
-            const isPinned = Boolean(a.closest('[data-pinned="true"], .pinned, [aria-label*="Pinned" i], [aria-label*="已固定"], [aria-label*="置顶"]'));
-            (isPinned ? pinned : normal).push(abs);
-          }
-          return [...normal, ...pinned].slice(0, 2);
-        }).catch(() => []);
-        let candidates = [];
-        const sbBudget = Math.min(deps.sidebarWaitMs ?? 4000, o.timeout);
-        const sbDeadline = Date.now() + sbBudget;
-        const menuTriggerRemaining = Math.min(deps.menuTriggerRemainingMs ?? 1800, Math.floor(sbBudget * 0.5));
-        let triedMenu = false;
-        while (Date.now() < sbDeadline) {
-          candidates = (await collectSidebar()).filter(u => o.allowed.test(u));
-          if (candidates.length > 0) break;
-          if (!triedMenu && Date.now() + menuTriggerRemaining >= sbDeadline) {
-            triedMenu = true;
-            await page.evaluate(() => {
-              const btn = document.querySelector('button[data-test-id="side-nav-menu-button"], button[aria-label="Main menu"], button[aria-label="主菜单"], button[aria-label*="菜单" i][aria-expanded="false"], button[aria-label*="menu" i][aria-expanded="false"]');
-              if (btn && !btn.disabled) btn.click();
-            }).catch(() => {});
-          }
-          await sleep(deps.pollIntervalMs ?? 250);
-        }
-        let navigated = false;
-        for (const href of candidates) {
-          sidebarChecked += 1;
-          try {
-            await page.goto(href, { waitUntil: 'domcontentloaded', timeout: o.timeout });
-            navigated = true;
-            await hydrate(true);
-            const candSnap = await takeSnap();
-            if (matchPrompt(candSnap) === true) {
-              snap = candSnap;
-              promptFound = true;
-              recoveredFromSidebar = true;
-              break;
-            }
-          } catch {}
-        }
-        if (!recoveredFromSidebar && navigated && page.url() !== origUrl) {
-          try {
-            await page.goto(origUrl, { waitUntil: 'domcontentloaded', timeout: o.timeout });
-            await hydrate(false);
-          } catch {}
-          snap = await takeSnap();
-          promptFound = matchPrompt(snap);
-        }
-      }
-      await atomicJSON(lastUsedPath, { ts: Date.now(), url: page.url() }).catch(() => {});
-      result.conversationUrl = page.url();
-      if (o.conversation !== undefined && o.conversation !== result.conversationUrl && !(recoveredFromSidebar && isBareNewChat(o.conversation))) {
-        fail('CONVERSATION_MISMATCH');
-      }
-      let controls = [];
-      let images = [];
-      if (snap.replyAfterLastUser) {
-        const mh = await page.evaluateHandle(({ assistant, user }) => {
-          const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none';
-          return [...document.querySelectorAll(assistant)].filter(e => !e.parentElement?.closest(assistant) && !e.closest(user) && visible(e)).at(-1) || null;
-        }, SELECTORS);
-        const mel = mh.asElement();
-        if (mel) {
-          try {
-            const found = await discover(mel, { kind: 'file' }, true);
-            controls = found.rows.controls;
-            images = found.rows.images;
-          } finally {
-            await mel.dispose().catch(() => {});
-          }
-        } else {
-          await mh.dispose().catch(() => {});
-        }
-      }
-      const hasMedia = {
-        image: controls.some(c => c.visible && c.kind === 'image'),
-        file: controls.some(c => c.visible && c.kind === 'file'),
-        video: controls.some(c => c.visible && c.kind === 'video'),
-      };
-      let state = 'STILL_GENERATING';
-      if (promptFound === false) state = 'PROMPT_MISSING';
-      else if (!snap.generating && snap.replyAfterLastUser && (snap.lastReplyText.length > 0 || controls.some(c => c.visible))) state = 'REPLIED';
-      Object.assign(result, {
-        ok: true,
-        code: 'CHECK_OK',
-        state,
-        generating: snap.generating,
-        userTurns: snap.userTurns,
-        modelTurns: snap.modelTurns,
-        promptFound,
-        recoveredFromSidebar,
-        sidebarChecked,
-        lastUserText: snap.lastUserText.slice(0, 400),
-        lastReplyText: snap.lastReplyText,
-        hasMedia,
-        inspect: { controls, images },
-      });
     } else {
       browser = await connect(o.cdp);
       const { context, page } = await selectPage(browser, o, result);
@@ -1213,6 +1306,11 @@ async function execute(o, deps = {}) {
     result.ok = false;
     result.code = error.code && /^[A-Z][A-Z_]+$/.test(error.code) ? error.code : 'MEDIA_ERROR';
     result.message = String(error.message).slice(0, 400);
+    if (checking) {
+      const gate = ['SORRY_GATE', 'CAPTCHA_GATE', 'LOGIN_REQUIRED'].includes(result.code);
+      Object.assign(result, { state: gate ? 'GATE' : 'UNCERTAIN', reason: result.code, safeToResend: false });
+      if (['HOLD_BUSY', 'MEDIA_BUSY'].includes(result.code)) result.skippedReloadReason = 'hold_busy';
+    }
   }
   if (result.items.length === 1) Object.assign(result, result.items[0]);
   else if (result.items.length > 1) result.display_markdown = result.items.map(i => i.display_markdown).join('\n\n');
@@ -1237,7 +1335,7 @@ async function main(argv) {
   return result.ok ? 0 : 3;
 }
 
-export { options, execute, DownloadWindow, trackPageFrames, validate, holdStatus, cleanupStage, SELECTORS, getConfig, loadChromium, main };
+export { options, execute, DownloadWindow, trackPageFrames, validate, holdStatus, cleanupStage, SELECTORS, getConfig, loadChromium, main, guardGeminiAsk, recordGeminiBaseline };
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

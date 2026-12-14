@@ -38,7 +38,7 @@ node scripts/install.mjs \
 ```
 
 安装器会依次完成：
-1. 创建私有运行时目录（`0700`）并拷贝 `bin/web-ai-relay`、`providers/gemini/gemini-media.mjs`、`diagnostics/gemini-dom-probe.mjs`。
+1. 创建私有运行时目录（`0700`）并拷贝 CLI、Gemini 媒体与恢复模块、只读诊断探针。
 2. 在 `--home` 目录内安装 `ai-browser-bridge@0.10.0` 与 `playwright-core`，并幂等应用 `patches/ai-browser-bridge-0.10.0/` 下的本地补丁。
 3. 在 `--bin-dir/web-ai-relay` 写入可执行入口（支持通过 `WEB_AI_RELAY_*` 环境变量覆盖默认值）。
 4. 将 `skills/gemini-web-relay/SKILL.md.tmpl` 渲染为最终 `SKILL.md` 并链接到所选 Agent 的 skills 目录：
@@ -50,6 +50,8 @@ node scripts/install.mjs \
 5. **绝不删除或修改已有的 `chrome-profile`**，重复运行安装器即可安全升级代码与 Skill。
 
 > 如需在离线环境测试安装器，可附加 `--no-npm` 跳过 npm 下载与补丁步骤。
+
+从 v0.1.0 升级时，先等现有请求和取件结束。应用补丁后用新代码启动后台桥接进程，确保发送前快照生效。升级可沿用原 Chrome 窗口和登录态。
 
 ---
 
@@ -79,10 +81,10 @@ node scripts/install.mjs \
 ~/.local/bin/web-ai-relay media check --reload-if-idle 60 --json
 
 # 4) 新开对话提问（指定模型与思维度）
-~/.local/bin/web-ai-relay ask --provider gemini --new --model neon --reasoning high --timeout 45000 --json --prompt '你好，请用一句话自我介绍'
+~/.local/bin/web-ai-relay ask --provider gemini --new --model neon --reasoning high --timeout 60000 --json --prompt '你好，请用一句话自我介绍'
 
 # 5) 在当前对话续聊
-~/.local/bin/web-ai-relay ask --provider gemini --timeout 30000 --json --prompt '再给一个简短示例'
+~/.local/bin/web-ai-relay ask --provider gemini --timeout 45000 --json --prompt '再给一个简短示例'
 
 # 6) 官方下载上一条回复生成的图片 / 文档 / 视频
 ~/.local/bin/web-ai-relay media fetch --kind image --json
@@ -129,3 +131,9 @@ node scripts/install.mjs \
   ~/.local/bin/web-ai-relay probe
   ```
 - 根据探针 JSON 中的 `selectors`、`modelButtons`、`lastModelVisibleControls` 字段即可快速定位需要更新的选择器。
+
+### Q6：提问超时或疑似一直转圈
+
+执行 `web-ai-relay media check --reload --json`。`REPLIED` 可直接取本轮回复，`STILL_GENERATING` 先只读复查，`UNCERTAIN` 和 `GATE` 按 `reason` 停手。`safeToResend: true` 才能用原命令补发一次。如果建议 `submit_existing_draft`，运行 `web-ai-relay media submit-draft --json` 保留编辑器内容及附件。
+
+桥接在 `state/gemini-attempts.json` 保存核验所需的完整问句和会话基线，文件权限为 `0600`。同一隔离端点内，同一标准化问句在 30 分钟内按同一次尝试保护。重复发送被拦截时，`ask` 以退出码 `4` 返回 `RELAY_*` 诊断。并发核验时，用 `--expected-prompt` 指定完整问句。

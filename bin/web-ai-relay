@@ -3,7 +3,7 @@
 # Built on top of YosefHayim/ai-browser-bridge (MIT).
 set -eu
 
-VERSION="0.1.0"
+VERSION="0.1.1"
 
 # Extensible provider allowlist (v1 enables gemini; future phases: chatgpt claude).
 ENABLED_PROVIDERS="gemini"
@@ -95,6 +95,7 @@ Usage:
   web-ai-relay thread --provider gemini [query] [--json]
   web-ai-relay media fetch --kind image|file|video [--conversation-url <url>] [--json]
   web-ai-relay media check [--reload | --reload-if-idle <sec>] [--expected-prompt <text>] [--json]
+  web-ai-relay media submit-draft [--conversation-url <url>] [--json]
   web-ai-relay media reset [--json]
   web-ai-relay --version | --help
 
@@ -186,8 +187,8 @@ case "${1:-}" in
   media)
     shift
     case "${1:-}" in
-      fetch|reset|check) ;;
-      *) echo "web-ai-relay media: use fetch, reset, or check." >&2; exit 2 ;;
+      fetch|reset|check|submit-draft) ;;
+      *) echo "web-ai-relay media: use fetch, reset, check, or submit-draft." >&2; exit 2 ;;
     esac
     prev=""
     for arg in "$@"; do
@@ -272,6 +273,9 @@ case "${1:-}" in
       exit 1
     }
     cmd="$1"
+    if [ "$cmd" = ask ]; then
+      export WEB_AI_RELAY_GUARD=1
+    fi
     shift
     set -- "$cmd" "--cdp-url=http://127.0.0.1:$port" "$@"
     ;;

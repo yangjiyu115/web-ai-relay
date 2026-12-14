@@ -39,6 +39,12 @@ try {
     '--file',
     'STILL_GENERATING',
     'PROMPT_MISSING',
+    'UNCERTAIN',
+    'shouldReloadNext',
+    'safeToResend',
+    'media submit-draft --json',
+    '--timeout 45000',
+    '--timeout 60000',
     'recoveredFromSidebar',
     'media fetch --kind image',
     'media fetch --kind file',
@@ -133,7 +139,9 @@ try {
     env: { PATH: '/usr/bin:/bin', HOME: userHome },
   });
   assert.equal(launcherRes.status, 0, launcherRes.stderr);
-  assert.match(launcherRes.stdout, /web-ai-relay v0\.1\.0/);
+  assert.match(launcherRes.stdout, /web-ai-relay v0\.1\.1/);
+  const installedMedia = await import(path.join(relayHome, 'providers', 'gemini', 'gemini-media.mjs'));
+  assert.equal(typeof installedMedia.guardGeminiAsk, 'function');
 
   // 5. Verify apply-patches guards (missing package & version mismatch)
   const missingTarget = path.join(temp, 'no-such-pkg');

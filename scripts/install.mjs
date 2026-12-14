@@ -102,7 +102,7 @@ async function runInstall(opts = {}) {
 
   const bridgeBin = path.join(binDir, 'web-ai-relay');
   const installedBin = path.join(relayHome, 'bin', 'web-ai-relay');
-  const installedMedia = path.join(relayHome, 'providers', 'gemini', 'gemini-media.mjs');
+  const providerDir = path.join(relayHome, 'providers', 'gemini');
   const installedProbe = path.join(relayHome, 'diagnostics', 'gemini-dom-probe.mjs');
   const canonicalSkillDir = path.join(relayHome, 'skills', SKILL_NAME);
   const canonicalSkillFile = path.join(canonicalSkillDir, 'SKILL.md');
@@ -144,7 +144,7 @@ async function runInstall(opts = {}) {
       path.join(relayHome, 'home'),
       path.join(relayHome, 'state'),
       path.join(relayHome, 'bin'),
-      path.join(relayHome, 'providers', 'gemini'),
+      providerDir,
       path.join(relayHome, 'diagnostics'),
       canonicalSkillDir,
       outputDir,
@@ -155,8 +155,10 @@ async function runInstall(opts = {}) {
 
     await fs.copyFile(path.join(REPO_ROOT, 'bin', 'web-ai-relay'), installedBin);
     await fs.chmod(installedBin, 0o755);
-    await fs.copyFile(path.join(REPO_ROOT, 'providers', 'gemini', 'gemini-media.mjs'), installedMedia);
-    await fs.chmod(installedMedia, 0o755);
+    for (const file of ['gemini-media.mjs', 'gemini-recovery.mjs']) {
+      await fs.copyFile(path.join(REPO_ROOT, 'providers', 'gemini', file), path.join(providerDir, file));
+    }
+    await fs.chmod(path.join(providerDir, 'gemini-media.mjs'), 0o755);
     await fs.copyFile(path.join(REPO_ROOT, 'diagnostics', 'gemini-dom-probe.mjs'), installedProbe);
     await fs.chmod(installedProbe, 0o755);
 

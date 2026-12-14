@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Offline tests for Gemini check command:
 // - Bare /app reload sidebar auto-recovery hit (stays on recovered chat)
-// - Bare /app reload sidebar miss (returns to bare /app + PROMPT_MISSING)
+// - Legacy bare /app sidebar miss (returns to bare /app without permission to resend)
 // - Collapsed sidebar menu expansion (clicks side-nav-menu-button then recovers)
 // - 60s idle warmup (--reload-if-idle) skip on recent / draft / generating
 import assert from 'node:assert/strict';
@@ -46,30 +46,21 @@ function makeMockPage({
       visited.push(href);
     },
     evaluate: async fn => {
-      const src = fn.toString();
-      // 1. hydrate readiness check
-      if (src.includes('hasEditor') && src.includes('hasTurns')) {
-        return true;
+      if (fn.name === 'readGeminiDOM') {
+        const s = getPageState();
+        return {
+          url: currentUrl, gate: null, editorReady: true, generating: s.generating,
+          drafts: hasDraft ? ['Unsent text'] : [], hasDraftAttachment: false,
+          turns: s.recentUserTexts.map(t => ({ texts: [t], reply: s.replyAfterLastUser ? { replyText: s.lastReplyText, hasMedia: {} } : null })),
+          modelTurns: s.modelTurns, links: menuExpanded ? sidebarLinksAfterMenu : sidebarLinksInitial,
+        };
       }
-      // 2. --reload-if-idle pre-check
-      if (src.includes('hasDraft')) {
-        return { isGen: getPageState().generating, hasDraft };
-      }
-      // 3. takeSnap
-      if (src.includes('replyAfterLastUser')) {
-        return getPageState();
-      }
-      // 4. collectSidebar
-      if (src.includes('data-sidebar-conv')) {
-        return menuExpanded ? sidebarLinksAfterMenu : sidebarLinksInitial;
-      }
-      // 5. collapsed sidebar menu button click
-      if (src.includes('side-nav-menu-button')) {
+      if (fn.toString().includes('side-nav-menu-button')) {
         menuClicks += 1;
         menuExpanded = true;
         return undefined;
       }
-      throw new Error('Unexpected page.evaluate call in test mock: ' + src.slice(0, 120));
+      throw new Error('Unexpected Gemini DOM evaluation');
     },
     evaluateHandle: async () => {
       if (!hasMediaControls.length) {
@@ -95,10 +86,8 @@ function makeMockPage({
     deps: {
       connect: async () => browser,
       hold: async () => ({ active: 0 }),
-      hydrateSettleMs: 5,
+      hydrateMs: 50,
       pollIntervalMs: 5,
-      sidebarWaitMs: 50,
-      menuTriggerRemainingMs: 25,
     },
   };
 }
@@ -164,7 +153,7 @@ try {
     assert.deepEqual(mock.visited, ['https://gemini.google.com/app', convUrl]);
   }
 
-  // 2. Bare /app reload -> sidebar miss -> navigates back to bare /app + PROMPT_MISSING
+  // 2. A legacy sidebar search can return to /app but cannot verify a drop.
   {
     const c1 = 'https://gemini.google.com/app/conv-demo-old01';
     const c2 = 'https://gemini.google.com/app/conv-demo-old02';
@@ -204,7 +193,8 @@ try {
     const o = await makeCheckOpts('sidebar-miss', ['--reload', '--expected-prompt', 'Brand new missing prompt']);
     const res = await execute(o, mock.deps);
     assert.equal(res.ok, true);
-    assert.equal(res.state, 'PROMPT_MISSING');
+    assert.equal(res.state, 'UNCERTAIN');
+    assert.equal(res.safeToResend, false);
     assert.equal(res.promptFound, false);
     assert.equal(res.recoveredFromSidebar, false);
     assert.equal(res.sidebarChecked, 2);

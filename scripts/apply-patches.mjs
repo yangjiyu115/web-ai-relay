@@ -41,6 +41,16 @@ const ACTIVE_PATCHES = [
       'if (reply.provider === "gemini")',
     ],
   },
+  {
+    name: 'gemini-attempt-hooks.patch',
+    target: 'dist/reply-listener-BUDa3EYt.mjs',
+    markers: ['await guardGeminiAsk(request)', 'await recordGeminiBaseline(page, relayAttemptId)'],
+  },
+  {
+    name: 'main-relay-guard-exit.patch',
+    target: 'dist/main.mjs',
+    markers: ['message.startsWith(\'{"ok":false,"code":"RELAY_\') ? 4 : 1'],
+  },
 ];
 
 async function fileExists(p) {

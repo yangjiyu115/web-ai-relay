@@ -3,7 +3,7 @@ name: gemini-web-relay
 description: 在支持 Skill 的本地 Agent 对话（如 Orca / Claude Code / Codex / Antigravity 等 CLI/IDE）中，按用户明确请求将问题转给已登录的独立网页 Gemini（包括指定模型与思维度、新开或续聊、查看指定会话、附明确授权的非涉密文件，以及图片/Word文档/视频官方下载），并忠实传回网页回复。不要将它用于普通本地推理或自动批量委派。
 ---
 
-# Gemini 网页转问（web-ai-relay v1）
+# Gemini 网页转问（web-ai-relay v0.1.1）
 
 用户明确请求转问网页 Gemini（含「帮我问下网页 Gemini」「新开…」「继续…」「切成…」「找到 xx 对话…」或带图/附件处理）时，调用本机隔离 CLI `{{BRIDGE_BIN}}`，不切换当前外层 Agent 模型，不调用其他网页 provider。
 
@@ -29,42 +29,37 @@ description: 在支持 Skill 的本地 Agent 对话（如 Orca / Claude Code / C
 {{BRIDGE_BIN}} media check --reload-if-idle 60 --json
 ```
 - 超过 **60 秒**未用（且无草稿、未生成）自动静默刷新保活，60 秒内连发追问免刷秒过。
-- 若返回 `CDP_UNAVAILABLE`（核对运行态可跑 `{{BRIDGE_BIN}} status`），请用户自行运行 `{{BRIDGE_BIN}} pilot-open` 亲自登录并立刻停手，绝不自动登录。
+- 若返回 `CDP_UNAVAILABLE`（核对运行态可跑 `{{BRIDGE_BIN}} status`），请用户自行运行 `{{BRIDGE_BIN}} pilot-open` 亲自登录并立刻停手，绝不自动登录。遇到 `GATE` 立即停手并报告原因。
 
 ### 第 2 步：各节点调用命令前的 1 行实时进度
 - **发问前（必报）**：`【进度】已发往网页 Gemini（Neon High · 新对话），等待回复中…` / `【进度】已发往网页 Gemini（沿用当前档位 · 当前对话续聊），等待回复中…`
 - **超时核验前**：`【进度】等待超时，正在刷新网页核验是否已答完…`
 - **假发送补发前**：`【进度】检测到假发送丢单，正在原话补发（第 1 次补发）…`
-- **纯文字续等前**：`【进度】网页 Gemini 仍在思考中，继续等待并复查…`
+- **续等前**：`【进度】网页 Gemini 仍在生成，继续等待并复查…`
 - **拒答重试前**：`【进度】网页触发模板拒答，正在微调重发（第 2 次尝试）…` / `【进度】仍触发模板拒答，正在精简重发（第 3 次尝试）…`
-- **拉取附件前**：`【进度】文字已回，正在拉取图片 / 文档 / 视频附件…`（若 `STILL_GENERATING` 直转取件：`【进度】网页正在生成图片 / 文档 / 视频，已转入等待取件…`）
+- **拉取附件前**：`【进度】文字已回，正在拉取图片 / 文档 / 视频附件…`
 
 ### 第 3 步：原话直传 `ask` + 超时三态判别 + 拒答微调
 ```sh
-{{BRIDGE_BIN}} ask --provider gemini --timeout 30000 --json --prompt '当前会话追问'
-{{BRIDGE_BIN}} ask --provider gemini --new --model neon --reasoning high --timeout 45000 --json --prompt '问题'
+{{BRIDGE_BIN}} ask --provider gemini --timeout 45000 --json --prompt '当前会话追问'
+{{BRIDGE_BIN}} ask --provider gemini --new --model neon --reasoning high --timeout 60000 --json --prompt '问题'
 {{BRIDGE_BIN}} ask --provider gemini --conversation '会话 ID 或标题' --timeout 45000 --json --prompt '追问'
 {{BRIDGE_BIN}} ask --provider gemini --new --file '/本轮授权文件' --timeout 60000 --json --prompt '问题'
 {{BRIDGE_BIN}} ask --provider gemini --new --timeout 45000 --out /tmp/gemini-relay-answer.md '问题'
 {{BRIDGE_BIN}} conversations --provider gemini --json
 {{BRIDGE_BIN}} thread --provider gemini '会话 ID 或标题' --json
 ```
-- **首轮超时分档（严禁设 `180000`）**：常规纯文字 `30000`；High 思考 / 长文总结 / 拒答重试 `45000`；生图 / 文档 / 视频 `60000`。
-- **规则 A · 超时三态判别（专治假转圈/长对话滑窗/新开对话落回新建页）**：
-  - 超时**严禁盲目重发 `ask`**！先吐超时核验进度，再跑 **1 次**（务必带 `--expected-prompt`，`--new` 超时不传裸 `/app` 的 `--conversation-url`）：
-    ```sh
-    {{BRIDGE_BIN}} media check --reload --expected-prompt '<本轮实际问句前20字>' --json
-    ```
-  - **新开对话自动侧边栏找回**：`--new` 刷新若落回空白 `/app`，`check --reload` 会自动查左侧边栏最新对话点进去核对 `expectedPrompt`——命中则停在该新对话并返回 `recoveredFromSidebar: true` 与真实 `conversationUrl`；没命中则自动退回 `/app` 报 `PROMPT_MISSING`。
-  - 严禁依赖长对话 `userTurns/modelTurns` 计数，严格按 `state` + `promptFound` + `lastReplyText` 分流：
-    1. **`REPLIED`**：零重发直接取 `lastReplyText`（长文可用 `{{BRIDGE_BIN}} thread`）。若正文是模板拒答，转规则 B 在已找回/当前对话重试（不再 `--new`）；否则仅当 `hasMedia.<目标类型>=true` 才进第 4 步，为 `false` 直接进第 5 步交卷。
-    2. **`STILL_GENERATING`（确认真在算——绝不高频硬刷防风控）**：绝不重发！媒体任务直接进第 4 步 `{{BRIDGE_BIN}} media fetch` 静默等待；纯文字改用**不带 `--reload` 的只读 `{{BRIDGE_BIN}} media check --json`** 每 **25–30 秒**复查（最多 3 轮，仅末轮疑二次断流才补 1 次 `--reload`）。
-    3. **`PROMPT_MISSING`**：先吐补发进度，封顶安全原话补发 **1 次**（原 `--new` 从空白页重新 `--new`）；再超时再 `check --reload` 1 次，仍缺失即停手汇报。
+- **首轮超时分档**：常规问答 `--timeout 45000`，Neon High 或联网搜索 `--timeout 60000`，媒体生成（图、文档、视频）`--timeout 60000`～`90000`。
+- **规则 A · 超时后先核验**。先报进度，再跑 `{{BRIDGE_BIN}} media check --reload --json` 一次。桥接自动读取发送前的完整问句、先查草稿和登录状态、无损刷新并在疑似丢单时隔约 2.5 秒复查。并发时可用 `--expected-prompt '<本轮完整问句>'` 指定本次尝试。按 `state` 分流：
+    1. **`REPLIED`**：直接交付 `lastReplyText`，用返回的 `conversationUrl`；`recoveredFromSidebar: true` 表示已找到新会话。有目标媒体时转第 4 步取件一次。只有纯文字模板拒答才转规则 B，在当前或已找回的会话内继续。
+    2. **`STILL_GENERATING`**：零补发。等 **20–25 秒**先跑只读 `{{BRIDGE_BIN}} media check --json`。只有 `shouldReloadNext: true` 才加 `--reload`，同一尝试最多 4 次刷新。文字、生成状态或媒体有进展时保持只读。
+    3. **`PROMPT_MISSING`**：仅 `safeToResend: true` 才原命令补发 **1 次**，问句、对话与授权附件保持原样。收到 `UNSENT_DRAFT_IN_COMPOSER` 且 `recommendedAction: "submit_existing_draft"` 时，用 `{{BRIDGE_BIN}} media submit-draft --json` 一次，保留已上传附件；此命令同样用掉唯一一次补发。存在附件却没有该建议时保留现场并报告。补发后仍超时则按本规则核验，禁止再次补发。
+    4. **`UNCERTAIN`、`GATE` 或其他报错**：报告 `reason`（或 `code`）及 `conversationUrl`，停止自动发送。`observedConversationId` 一旦出现，禁止再次 `--new`；遇 `/sorry/`、登录校验或 CAPTCHA 立即停手。
 - **规则 B · 纯文字官方模板拒答微调（最多共 3 次封顶）**：
   - 仅当 `RC=0`（或经规则 A `REPLIED` 捞回）返回「我是一个文本 AI，这超出了我的能力范围」「我只是一个语言模型，不具备这方面的信息或能力」「我只是一个语言模型，理解不了这个问题，因此没法帮上忙」「I'm just a text-based AI」时：
     - 第 2 次（`--timeout 45000`）：同对话保原意保字数轻度软化（含 `skill`/插件/配置/执行等词时优先改写为「整理成一份文字说明 / Markdown 文档模板」）；
     - 第 3 次（`--timeout 45000`）：精简为核心 1–2 句口语问句；仍拒立刻停手。
-  - 登录失效、2FA/CAPTCHA、`/sorry/`、CLI/CDP 报错、未发送、政策安全红线**一律零重试**。
+  - 登录失效、2FA/CAPTCHA、`/sorry/`、CLI/CDP 报错、明确未发送、政策安全红线**一律零重试**。
 
 ### 第 4 步：按需官方取件（图片 / Word等文档 / 视频两步法）
 要求出图/文档/视频时，**严禁传 `--image`**，先吐拉取附件进度，再执行 **1 次**（落盘 `{{OUTPUT_DIR}}/<YYYY-MM>/`，`0600` 权限）：

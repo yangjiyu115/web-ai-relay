@@ -1,0 +1,10 @@
+--- a/dist/main.mjs
++++ b/dist/main.mjs
+@@ -2661,6 +2661,6 @@
+ 	let message = String(error);
+ 	if (error instanceof Error) message = error.message;
+ 	console.error(removeTerminalControls(message));
+-	process.exitCode = 1;
++	process.exitCode = message.startsWith('{"ok":false,"code":"RELAY_') ? 4 : 1;
+ }
+ export {};
