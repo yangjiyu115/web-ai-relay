@@ -49,7 +49,8 @@ function readGeminiDOM(s) {
   const all = selector => [...document.querySelectorAll(selector)];
   const text = e => [...new Set([e.innerText, e.textContent].map(t => String(t ?? '').trim()).filter(Boolean))];
   const roots = selector => all(selector).filter(e => !e.parentElement?.closest(selector) && !e.closest('[hidden], [aria-hidden="true"]'));
-  const editor = all(s.editor).find(visible);
+  const editors = all(s.editor).filter(visible);
+  const editor = editors.find(e => e.closest(s.composer)) || editors[0];
   const drafts = editor ? [...new Set([String(editor.value ?? '').trim(), ...text(editor)].filter(Boolean))] : [];
   let composer = editor?.closest(s.composer);
   while (composer?.parentElement?.closest(s.composer)) composer = composer.parentElement.closest(s.composer);
@@ -171,21 +172,28 @@ function readGeminiDOM(s) {
   }
   const draftProof = JSON.stringify([historyKey, drafts, links, hasDraftAttachment, pendingUpload,
     attachmentKeys, fileInputs.map(e => e.files.length)]);
-  if (s.submitProof !== undefined) {
-    if (!editor || gate || generating || pendingUpload || s.submitProof !== draftProof) return false;
-    const buttons = all(s.sendButton).filter(e => inComposer(e) && visible(e));
+  let sendReady = false;
+  if ((s.checkSend || s.submitProof !== undefined) && composer && !gate && !generating && !pendingUpload &&
+      !all('[role="dialog"], [aria-modal="true"]').some(visible)) {
+    const buttons = all(s.sendButton).filter(e => inComposer(e) && visible(e) &&
+      !e.disabled && !e.closest('[aria-disabled="true"], fieldset[disabled]'));
     const button = buttons.length === 1 ? buttons[0] : null;
-    if (!button) return false;
-    const rect = button.getBoundingClientRect();
-    if (!button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))) return false;
-    button.click();
-    return true;
+    if (button) {
+      const rect = button.getBoundingClientRect();
+      sendReady = rect.width > 0 && rect.height > 0 &&
+        button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+      if (sendReady && s.submitProof === draftProof) {
+        button.click();
+        return true;
+      }
+    }
   }
+  if (s.submitProof !== undefined) return false;
   const historyDisabled = all(s.historyDisabled).some(visible) || /(?:activity is turned off|history is off|对话记录已关闭|聊天记录已关闭)/i.test(notice);
   return {
     url, gate, generating, editorReady: !!editor && document.readyState !== 'loading', drafts, hasDraftAttachment,
     pendingUpload, attachmentKeys, turns, modelTurns: models.length, orphanReply: users.length ? null : replyData(models.at(-1)),
-    links, historyDisabled, emptyHistory: all(s.emptyHistory).some(visible), historyKey, draftProof,
+    links, historyDisabled, emptyHistory: all(s.emptyHistory).some(visible), historyKey, draftProof, sendReady,
   };
 }
 
@@ -278,7 +286,8 @@ function attachmentsMatch(a, s) {
 }
 
 function draftMatches(a, s) {
-  return !!a && attachmentsMatch(a, s) && matchesPrompt(a.prompt, s.drafts) && !!absenceProof(a, s, { draft: true });
+  return !!a && attachmentsMatch(a, s) && s.drafts.some(text => promptHash(text) === a.promptHash) &&
+    !!absenceProof(a, s, { draft: true });
 }
 
 function progress(a, s, reply, hasMedia, reloaded) {

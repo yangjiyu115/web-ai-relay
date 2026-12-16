@@ -1,5 +1,18 @@
 --- a/dist/reply-listener-BUDa3EYt.mjs
 +++ b/dist/reply-listener-BUDa3EYt.mjs
+@@ -188,10 +188,10 @@
+ 	async count(selector) {
+ 		return await this.page.locator(selector).count();
+ 	}
+-	async fill(selectors, prompt) {
++	async fill(selectors, prompt, timeout) {
+ 		const locator = await this.findFirstUsable(selectors);
+ 		if (locator == null) return false;
+-		await locator.fill(prompt);
++		await locator.fill(prompt, { timeout });
+ 		this.filledComposer = locator;
+ 		return true;
+ 	}
 @@ -241,10 +241,11 @@
  		}
  		return true;
@@ -170,7 +183,7 @@
  		const stopReply = askServices.provider.stopReply;
  		if (stopReply == null) throw new Error(`${label} ask does not take --stop.`);
  		await stopReply.call(askServices.provider, page);
-@@ -9940,11 +9973,15 @@
+@@ -9940,11 +9973,19 @@
  		(!geminiModel || mode.split(" ")[0] === geminiModel) &&
  		(!geminiReasoning || mode.endsWith(" " + geminiReasoning)),
  		"Could not confirm Gemini model and Thinking level before sending. No prompt sent.") : undefined;
@@ -179,15 +192,19 @@
 -		await recordGeminiBaseline(page, relayAttemptId);
 -	}
 -	await askServices.provider.sendPrompt(page, askRequest.prompt);
-+	let beforeSubmit;
-+	if (relay) {
-+		await relay.verifyGeminiPreSend(page, relayAttemptId);
-+		beforeSubmit = async () => {
-+			await relay.verifyGeminiPreSend(page, relayAttemptId, { filled: true });
-+			await relay.claimGeminiSubmission(page, relayAttemptId);
-+		};
++	if (relay && target?.tools?.filePaths?.length) {
++		await relay.sendGeminiAttachmentPrompt(page, relayAttemptId, askRequest.prompt);
++	} else {
++		let beforeSubmit;
++		if (relay) {
++			await relay.verifyGeminiPreSend(page, relayAttemptId);
++			beforeSubmit = async () => {
++				await relay.verifyGeminiPreSend(page, relayAttemptId, { filled: true });
++				await relay.claimGeminiSubmission(page, relayAttemptId);
++			};
++		}
++		await askServices.provider.sendPrompt(page, askRequest.prompt, beforeSubmit);
 +	}
-+	await askServices.provider.sendPrompt(page, askRequest.prompt, beforeSubmit);
  	var timeoutMs = 3e5;
  	if (askRequest.timeoutMs != null) timeoutMs = askRequest.timeoutMs;
  	let reply = "";

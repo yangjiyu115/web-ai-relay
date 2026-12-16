@@ -57,6 +57,7 @@ const ACTIVE_PATCHES = [
     markers: [
       'await relay.claimGeminiSubmission(page, relayAttemptId)',
       'relay.uploadGeminiAttachments(page, relayAttemptId, files, menu)',
+      'await relay.sendGeminiAttachmentPrompt(page, relayAttemptId, askRequest.prompt)',
     ],
   },
 ];

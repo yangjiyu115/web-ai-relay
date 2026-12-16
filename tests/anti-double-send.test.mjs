@@ -57,7 +57,7 @@ function mockPage(initialUrl, sample, opts = {}) {
       reads++;
       const s = {
         url, gate: null, editorReady: true, generating: false, drafts: [], hasDraftAttachment: false,
-        pendingUpload: false, turns: [], modelTurns: 0, orphanReply: null, links: oldUrls,
+        pendingUpload: false, turns: [], modelTurns: 0, orphanReply: null, links: oldUrls, sendReady: true,
         historyDisabled: false, emptyHistory: false,
         ...sample({ url, elapsed: now - lastNav, now, reloaded, menuExpanded }),
       };
@@ -379,12 +379,16 @@ test('real composer submission validates the attachment snapshot and clicks the 
   const thumbnail = { ...attachment, tagName: 'IMG', contains: node => node === thumbnail };
   const button = { ...element, getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }), click: () => { clicks++; } };
   button.contains = e => e === button;
-  const selectors = { editor: 'editor', composer: 'composer', draftAttachment: 'attachment', attachmentItem: 'attachment', sendButton: 'send' };
+  let buttons = [button], topmost = button, progress = [];
+  const selectors = {
+    editor: 'editor', composer: 'composer', draftAttachment: 'attachment', attachmentItem: 'attachment',
+    sendButton: 'send', uploadProgress: 'progress',
+  };
   const observe = extra => vm.runInNewContext(`(${readGeminiDOM.toString()})(selectors)`, {
     selectors: { ...selectors, ...extra },
     document: {
-      readyState: 'complete', body: { innerText: '' }, elementFromPoint: () => button,
-      querySelectorAll: selector => ({ editor: [editor], attachment: [attachment, thumbnail], send: [button] })[selector] || [],
+      readyState: 'complete', body: { innerText: '' }, elementFromPoint: () => topmost,
+      querySelectorAll: selector => ({ editor: [editor], attachment: [attachment, thumbnail], send: buttons, progress })[selector] || [],
     },
     getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
     location: new URL(priorUrl),
@@ -392,6 +396,16 @@ test('real composer submission validates the attachment snapshot and clicks the 
   const first = observe();
   assert.equal(first.hasDraftAttachment, true);
   assert.equal(first.attachmentKeys.length, 1);
+  assert.equal(observe({ checkSend: true }).sendReady, true);
+  buttons = [button, { ...button }];
+  assert.equal(observe({ submitProof: first.draftProof }), false);
+  buttons = [button];
+  topmost = {};
+  assert.equal(observe({ submitProof: first.draftProof }), false);
+  topmost = button;
+  progress = [element];
+  assert.equal(observe({ submitProof: first.draftProof }), false);
+  progress = [];
   attachment.textContent = 'another-fixture.png';
   assert.equal(observe({ submitProof: first.draftProof }), false);
   assert.equal(clicks, 0);
