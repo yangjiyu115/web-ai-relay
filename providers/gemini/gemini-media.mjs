@@ -20,6 +20,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RETRY_WINDOW_MS = 30 * 60 * 1000;
 const SNAPSHOT_TIMEOUT_MS = 2000;
 const UPLOAD_TIMEOUT_MS = 15000;
+const SEND_READY_TIMEOUT_MS = 5000;
+const SEND_RECEIPT_MS = 1500;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const run = (cmd, args, timeout = 20000) =>
   execFileSync(cmd, args, { encoding: 'utf8', timeout, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -397,11 +399,11 @@ async function bounded(work, ms) {
   } finally { clearTimeout(timer); }
 }
 
-async function snapshot(page, extra = {}) {
+async function snapshot(page, extra = {}, timeout = SNAPSHOT_TIMEOUT_MS) {
   const url = page.url();
   const gate = urlGate(url);
   if (gate) return { url, gate };
-  return bounded(page.evaluate(readGeminiDOM, { ...OBSERVATION, ...extra }), SNAPSHOT_TIMEOUT_MS);
+  return bounded(page.evaluate(readGeminiDOM, { ...OBSERVATION, ...extra }), timeout);
 }
 
 async function requireIdle(hold, sock) {
@@ -549,8 +551,8 @@ async function geminiDraftPresent(page) {
   return !s || !!hasComposerDraft(s);
 }
 
-async function readAskPage(page, o, attempt) {
-  const s = await snapshot(page, { baseline: true, legacyAnchor: needsLegacyAnchor(attempt) }).catch(() => null);
+async function readAskPage(page, o, attempt, checkSend) {
+  const s = await snapshot(page, { baseline: true, legacyAnchor: needsLegacyAnchor(attempt), checkSend }).catch(() => null);
   if (s?.gate) fail(s.gate);
   if (!s?.editorReady || !o.allowed.test(s.url) || s.generating) fail('PRE_SEND_UNVERIFIED');
   return s;
@@ -584,8 +586,8 @@ async function recordGeminiBaseline(page, attemptId) {
   } catch (e) { throw guardError(e, page.url()); }
 }
 
-async function preparedAskPage(page, o, a) {
-  const s = await readAskPage(page, o, a);
+async function preparedAskPage(page, o, a, checkSend) {
+  const s = await readAskPage(page, o, a, checkSend);
   if (a.resendCount > 0) {
     const updated = await observeConversation(o, a, s);
     if (updated.observedConversationId) fail('OBSERVED_CONVERSATION_EXISTS');
@@ -600,10 +602,14 @@ async function verifyGeminiPreSend(page, attemptId, { filled = false } = {}) {
   try {
     const a = await loadAskAttempt(o, attemptId);
     const s = await preparedAskPage(page, o, a);
-    if (filled ? !s.drafts.some(text => promptHash(text) === a.promptHash) : s.drafts.length > 0) fail('DRAFT_PRESENT');
-    if (!attachmentsMatch(a, s)) fail(a.expectedAttachments ? 'UPLOAD_INCOMPLETE' : 'DRAFT_PRESENT');
+    requireSendDraft(a, s, filled);
     return s;
   } catch (e) { throw guardError(e, page.url()); }
+}
+
+function requireSendDraft(a, s, filled) {
+  if (filled ? !s.drafts.some(text => promptHash(text) === a.promptHash) : s.drafts.length > 0) fail('DRAFT_PRESENT');
+  if (!attachmentsMatch(a, s)) fail(a.expectedAttachments ? 'UPLOAD_INCOMPLETE' : 'DRAFT_PRESENT');
 }
 
 async function uploadGeminiAttachments(page, attemptId, files, menu, { now = Date.now, sleep: wait = sleep } = {}) {
@@ -671,28 +677,82 @@ async function uploadGeminiAttachments(page, attemptId, files, menu, { now = Dat
   } catch (e) { throw guardError(e, page.url()); }
 }
 
+async function waitGeminiReceipt(page, a, before, { now = Date.now, sleep: wait = sleep }) {
+  const deadline = now() + SEND_RECEIPT_MS;
+  while (now() < deadline) {
+    const s = await snapshot(page, { baseline: true }, Math.min(SNAPSHOT_TIMEOUT_MS, deadline - now())).catch(() => null);
+    if (s?.gate) break;
+    if (s) {
+      const id = conversationId(s.url);
+      const samePage = s.url === before.url;
+      const newId = a.isNew && freshId(a, id) ? id : undefined;
+      if (!samePage && !newId && (!id || id !== conversationId(before.url))) break;
+      if (boundIndex(a, s, undefined, newId) >= 0) return;
+      // Clearing or generating in another conversation does not acknowledge this send.
+      if (samePage && (s.generating || (s.editorReady && !hasComposerDraft(s)))) return;
+    }
+    await wait(Math.min(100, Math.max(0, deadline - now())));
+  }
+  fail('SUBMISSION_UNVERIFIED');
+}
+
+async function sendGeminiAttachmentPrompt(page, attemptId, prompt, deps = {}) {
+  const o = options(['check']);
+  const now = deps.now || Date.now;
+  const wait = deps.sleep || sleep;
+  try {
+    const a = await loadAskAttempt(o, attemptId);
+    const initial = await preparedAskPage(page, o, a);
+    if (!a.expectedAttachments || promptHash(prompt) !== a.promptHash) fail('PRE_SEND_UNVERIFIED');
+    requireSendDraft(a, initial, false);
+    if (!await page.fill([OBSERVATION.editor], prompt, SEND_READY_TIMEOUT_MS).catch(() => false)) fail('PRE_SEND_UNVERIFIED');
+    const deadline = now() + SEND_READY_TIMEOUT_MS;
+    let ready;
+    while (now() < deadline) {
+      const s = await preparedAskPage(page, o, a, true);
+      requireSendDraft(a, s, true);
+      if (s.sendReady) {
+        ready = s;
+        break;
+      }
+      await wait(Math.min(100, Math.max(0, deadline - now())));
+    }
+    if (!ready) fail('PRE_SEND_UNVERIFIED');
+    await claimSubmission(o, attemptId);
+    // This evaluation checks the same conversation, draft and live button in
+    // the same browser task as the click. A lost evaluation reply is ambiguous.
+    const clicked = await snapshot(page, { baseline: true, submitProof: ready.draftProof })
+      .catch(() => fail('SUBMISSION_UNVERIFIED'));
+    if (clicked !== true) fail(clicked?.gate || 'PRE_SEND_UNVERIFIED');
+    await waitGeminiReceipt(page, a, ready, deps);
+  } catch (e) { throw guardError(e, page.url()); }
+}
+
 async function submitDraft(page, o, result, attempt, deps) {
-  const initial = await snapshot(page);
+  const initial = await snapshot(page, { checkSend: true });
   result.conversationUrl = initial.url;
   if (initial.gate) fail(initial.gate);
   if (o.conversation !== undefined && o.conversation !== initial.url) fail('CONVERSATION_MISMATCH');
   if (attempt) attempt = await observeConversation(o, attempt, initial);
   canReserve(attempt);
   if (!draftMatches(attempt, initial)) fail('DRAFT_NOT_VERIFIED');
+  if (!initial.sendReady) fail('DRAFT_CHANGED_OR_SEND_UNAVAILABLE');
   const stabilityMs = deps.stableMs ?? 2500;
   if (o.timeout <= stabilityMs) fail('STABILITY_CHECK_TIMED_OUT');
   await (deps.sleep || sleep)(stabilityMs);
-  const final = await snapshot(page);
+  const final = await snapshot(page, { checkSend: true });
   result.conversationUrl = final.url;
   attempt = await observeConversation(o, attempt, final);
   canReserve(attempt);
   if (final.gate) fail(final.gate);
   const proof = absenceProof(attempt, final, { draft: true });
   if (!draftMatches(attempt, final) || proof !== absenceProof(attempt, initial, { draft: true }) || final.draftProof !== initial.draftProof) fail('DRAFT_NOT_VERIFIED');
+  if (!final.sendReady) fail('DRAFT_CHANGED_OR_SEND_UNAVAILABLE');
   await requireIdle(deps.hold || holdStatus, o.hold);
   await claimSubmission(o, attempt.attemptId, proof);
-  const submitted = await snapshot(page, { submitProof: final.draftProof });
+  const submitted = await snapshot(page, { submitProof: final.draftProof }).catch(() => fail('SUBMISSION_UNVERIFIED'));
   if (submitted !== true) fail(submitted?.gate || 'DRAFT_CHANGED_OR_SEND_UNAVAILABLE');
+  if (attempt.expectedAttachments) await waitGeminiReceipt(page, attempt, final, deps);
   Object.assign(result, { ok: true, code: 'DRAFT_SUBMITTED', state: 'STILL_GENERATING', attemptId: attempt.attemptId, resendCount: 1, safeToResend: false });
 }
 
@@ -1486,7 +1546,8 @@ async function main(argv) {
 
 export {
   options, execute, DownloadWindow, trackPageFrames, validate, holdStatus, cleanupStage, SELECTORS, getConfig, loadChromium, main,
-  guardGeminiAsk, recordGeminiBaseline, claimGeminiSubmission, geminiDraftPresent, uploadGeminiAttachments, verifyGeminiPreSend,
+  guardGeminiAsk, recordGeminiBaseline, claimGeminiSubmission, geminiDraftPresent, uploadGeminiAttachments,
+  verifyGeminiPreSend, sendGeminiAttachmentPrompt,
 };
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
