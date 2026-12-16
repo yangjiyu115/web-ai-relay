@@ -6,8 +6,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
 import vm from 'node:vm';
-import { execute, guardGeminiAsk, options, recordGeminiBaseline } from '../providers/gemini/gemini-media.mjs';
-import { APP, MAX_RELOADS, anchorIndex, boundIndex, matchesPrompt, readGeminiDOM } from '../providers/gemini/gemini-recovery.mjs';
+import { execute, geminiDraftPresent, guardGeminiAsk, options, recordGeminiBaseline, uploadGeminiAttachments } from '../providers/gemini/gemini-media.mjs';
+import { APP, MAX_RELOADS, anchorIndex, boundIndex, matchesPrompt, promptHash, readGeminiDOM } from '../providers/gemini/gemini-recovery.mjs';
 
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'web-ai-relay-recovery-'));
 after(() => fs.rm(temp, { recursive: true, force: true }));
@@ -32,11 +32,16 @@ function mockPage(initialUrl, sample, opts = {}) {
   let submitted = 0;
   let reads = 0;
   let menuExpanded = false;
+  let visibility = opts.visibility ?? 'visible', activations = 0;
   const visited = [];
   const sleeps = [];
   const page = {
     url: () => url,
     isClosed: () => false,
+    async bringToFront() {
+      activations++;
+      visibility = 'visible';
+    },
     async reload() {
       reloaded++;
       lastNav = now;
@@ -49,6 +54,7 @@ function mockPage(initialUrl, sample, opts = {}) {
       lastNav = now;
     },
     async evaluate(fn, arg) {
+      if (fn.name === 'readTabVisibility') return visibility;
       if (fn.toString().includes('side-nav-menu-button')) {
         menuExpanded = true;
         return;
@@ -78,6 +84,7 @@ function mockPage(initialUrl, sample, opts = {}) {
     get submitted() { return submitted; },
     get reloaded() { return reloaded; },
     get reads() { return reads; },
+    get activations() { return activations; },
     deps: {
       connect: async port => { assert.equal(port, endpoint); return browser; },
       hold: async () => ({ active: 0 }),
@@ -163,6 +170,51 @@ test('a durable ask claim blocks both retry paths even when the editor still sho
   assert.equal(late.submitted, 0);
   const reply = mockPage(priorUrl, () => ({ turns: [prior(), turn(prompt, 'Arrived later')] }));
   assert.equal((await r.check(reply)).lastReplyText, 'Arrived later');
+});
+
+test('media reset clears only unused resend reservations for its own endpoint', async t => {
+  const r = await runtime(t);
+  const { ask, id } = await r.init();
+  const missing = mockPage(priorUrl, () => ({ turns: [prior()] }));
+  assert.equal((await r.check(missing, '--reload')).safeToResend, true);
+  await guardGeminiAsk(ask, missing.deps);
+  const data = await r.state();
+  const locked = data.attempts[0];
+  const otherEndpoint = 'http://127.0.0.1:9468';
+  const protectedRecords = [
+    { ...locked, attemptId: 'fixture-send-claimed', submissionMayHaveOccurred: true },
+    { ...locked, attemptId: 'fixture-confirmed', serverConfirmed: true },
+    { ...locked, attemptId: 'fixture-observed', observedConversationId: 'fixture-observed-chat' },
+    { ...locked, attemptId: 'fixture-legacy' },
+    { ...locked, attemptId: 'fixture-other-endpoint', cdp: otherEndpoint },
+    { ...locked, attemptId: 'fixture-unused-quota', resendCount: 0 },
+  ];
+  delete protectedRecords[3].submissionMayHaveOccurred;
+  for (const saved of protectedRecords) {
+    saved.prompt = saved.attemptId;
+    saved.promptHash = promptHash(saved.prompt);
+  }
+  data.attempts.push(...protectedRecords);
+  data.active[otherEndpoint] = 'fixture-other-endpoint';
+  await fs.writeFile(r.stateFile, JSON.stringify(data));
+  const calls = [];
+  const reset = await execute(options(['reset', '--json']), {
+    ...missing.deps,
+    connect: async () => ({
+      newBrowserCDPSession: async () => ({
+        async send(method, params) { calls.push([method, params]); },
+        async detach() {},
+      }),
+      async close() {},
+    }),
+  });
+  assert.equal(reset.code, 'RESET_OK');
+  assert.deepEqual(calls, [['Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: false }]]);
+  const afterReset = await r.state();
+  assert.equal(await r.stored(id), undefined);
+  assert.deepEqual(afterReset.attempts, protectedRecords);
+  assert.deepEqual(afterReset.active, { [otherEndpoint]: 'fixture-other-endpoint' });
+  assert.notEqual(await guardGeminiAsk(ask), id);
 });
 
 test('new chat waits past old sidebar items and inspects every new ID until the prompt matches', async t => {
@@ -278,8 +330,16 @@ function element(tag, selectors = [], children = [], fields = {}) {
     nodeType: 1, tagName: tag.toUpperCase(), getClientRects: () => [{}], getAttribute: () => null,
     childNodes: children.map(child => typeof child === 'string'
       ? { nodeType: 3, nodeValue: child, textContent: child } : child),
-    matches(selector = '') { return selector.split(',').some(part => [tag, ...selectors].includes(part.trim())); },
+    matches(selector = '') {
+      return selector.split(',').some(part => {
+        const rule = part.trim();
+        if ([tag, ...selectors].includes(rule)) return true;
+        const suffix = ` ${tag}`;
+        return rule.endsWith(suffix) && !!this.parentElement?.closest(rule.slice(0, -suffix.length));
+      });
+    },
     closest(selector) { return this.matches(selector) ? this : this.parentElement?.closest(selector) || null; },
+    contains(other) { return this === other || this.childNodes.some(child => child.contains?.(other)); },
     querySelectorAll(selector) {
       return this.childNodes.filter(child => child.nodeType === 1).flatMap(child => [
         ...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector),
@@ -307,7 +367,9 @@ function readHistory(nodes, options = {}, url = priorUrl) {
     selectors: { user: 'user-query', assistant: 'model-response', editor: 'editor', ...options },
     document: {
       body: { innerText: '' }, readyState: 'complete',
-      querySelectorAll: selector => nodes.filter(node => node.matches(selector)),
+      querySelectorAll: selector => nodes.flatMap(node => [
+        ...(node.matches(selector) ? [node] : []), ...node.querySelectorAll(selector),
+      ]),
     },
     Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
     getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
@@ -343,9 +405,101 @@ test('current text contains all ordered query lines and preserves real repetitio
 
 test('fallback separates author text from controls and keeps a literal introductory phrase', () => {
   const fallback = userTurn(readerLabel('你说：读屏副本'), element('div', [], ['你说原作者是谁']),
-    element('button', [], ['Edit']), element('attachment-card', [], ['fixture.jpg']));
+    element('button', [], ['Edit']), element('attachment-card', [], ['fixture.jpg']),
+    element('user-query-file-preview', [], ['another-fixture.jpg']),
+    element('div', ['.query-file-preview'], ['fixture document.pdf']));
   const snapshot = readHistory([fallback]);
   assert.deepEqual([...snapshot.turns[0].texts], ['你说原作者是谁']);
+});
+
+const previewImage = src => element('img', ['.preview-image'], [], {
+  getAttribute: name => ({ src, alt: 'Uploaded image preview' })[name] ?? null,
+});
+const attachmentComposer = previews => element('input-area-v2', [], [
+  element('rich-textarea', [], [element('div', ['rich-textarea .ql-editor'])]),
+  element('div', ['.uploader-file-preview-container'], [
+    element('div', ['.attachment-preview-wrapper'], previews),
+  ]),
+]);
+
+test('Gemini waits for its spinner and verifies two same-alt previews with distinct blob sources', async t => {
+  const r = await runtime(t);
+  const files = ['first.jpg', 'second.jpg'].map(file => path.join(r.home, file));
+  const ask = r.request();
+  const id = await guardGeminiAsk({ ...ask, target: { tools: { filePaths: files } } });
+  await Promise.all(files.map(file => fs.writeFile(file, 'fixture only')));
+  const previews = [], readings = [], uploadTimes = [];
+  const user = userTurn(query(line(priorText)));
+  let spinner = null, now = 0;
+  const page = {
+    url: () => priorUrl,
+    count: async selector => Number(selector === 'input[type="file"]'),
+    async setInputFiles(_selector, [file]) {
+      assert.equal(spinner, null);
+      assert.equal(file, files[previews.length]);
+      const index = previews.length;
+      uploadTimes.push(now);
+      spinner = index ? element('div', ['.mat-mdc-progress-spinner']) : element('mat-progress-spinner');
+      previews.push(element('uploader-file-preview', [], [
+        element('div', ['.file-preview-container'], [
+          element('div', ['.new-file-preview-container'], [
+            element('button', ['.preview-image-button'], [previewImage(`blob:fixture-photo-${index}`)]),
+            element('button', ['button.cancel-button']),
+          ]),
+        ]),
+      ]));
+      return true;
+    },
+    async evaluate(fn, selectors) {
+      if (fn.name === 'readTabVisibility') return 'visible';
+      assert.equal(fn, readGeminiDOM);
+      const composer = attachmentComposer([...previews, ...(spinner ? [spinner] : [])]);
+      const result = readHistory([user, composer], selectors);
+      readings.push({ pending: result.pendingUpload, keys: [...result.attachmentKeys] });
+      return result;
+    },
+  };
+  const menu = {
+    selector: 'input[type="file"]',
+    isOpen: () => assert.fail('The resident file input needs no tools menu'),
+    toggle: () => assert.fail('The resident file input needs no tools menu'),
+  };
+  await recordGeminiBaseline(page, id);
+  await uploadGeminiAttachments(page, id, files, menu, {
+    now: () => now,
+    async sleep(ms) {
+      now += ms;
+      if (now - uploadTimes.at(-1) >= 400) spinner = null;
+    },
+  });
+  assert.deepEqual(uploadTimes, [0, 400]);
+  assert.equal(now, 800);
+  assert.ok(readings.some(reading => reading.pending && reading.keys.length === 1));
+  assert.ok(readings.some(reading => reading.pending && reading.keys.length === 2));
+  const one = readings.find(reading => !reading.pending && reading.keys.length === 1);
+  const two = readings.at(-1);
+  assert.equal(two.pending, false);
+  assert.equal(two.keys.length, 2);
+  assert.equal(two.keys[0], one.keys[0]);
+  assert.match(two.keys[0], /blob:fixture-photo-0/);
+  assert.match(two.keys[1], /blob:fixture-photo-1/);
+});
+
+test('Gemini gives identical fallback thumbnails distinct keys within a batch wrapper', async t => {
+  await runtime(t);
+  const composer = attachmentComposer([previewImage('blob:fixture-same'), previewImage('blob:fixture-same')]);
+  let result;
+  const page = {
+    url: () => priorUrl,
+    async evaluate(fn, selectors) {
+      assert.equal(fn, readGeminiDOM);
+      result = readHistory([composer], selectors);
+      return result;
+    },
+  };
+  assert.equal(await geminiDraftPresent(page), true);
+  assert.equal(result.attachmentKeys.length, 2);
+  assert.equal(new Set(result.attachmentKeys).size, 2);
 });
 
 test('legacy doubled text is accepted only for a unique earlier anchor in the same conversation', () => {
@@ -374,7 +528,7 @@ test('real composer submission validates the attachment snapshot and clicks the 
   const editor = { ...element, innerText: prompt, textContent: prompt };
   const attachment = {
     ...element, tagName: 'UPLOADED-FILE', textContent: 'fixture-image.png',
-    matches: () => true, contains: node => node === thumbnail, querySelectorAll: () => [],
+    matches: selector => selector === 'attachment', contains: node => node === thumbnail, querySelectorAll: () => [],
   };
   const thumbnail = { ...attachment, tagName: 'IMG', contains: node => node === thumbnail };
   const button = { ...element, getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }), click: () => { clicks++; } };
@@ -529,6 +683,17 @@ test('the matching draft skips a reload and the composer path spends the same on
   assert.equal((await r.stored(id)).resendCount, 1);
 });
 
+test('checking a hidden draft leaves its tab alone and explicit submission activates it once', async t => {
+  const r = await runtime(t);
+  await r.init();
+  const m = mockPage(priorUrl, () => ({ turns: [prior()], drafts: [prompt] }), { visibility: 'hidden' });
+  assert.equal((await r.check(m)).recommendedAction, 'submit_existing_draft');
+  assert.equal(m.activations, 0);
+  assert.equal((await execute(options(['submit-draft']), m.deps)).code, 'DRAFT_SUBMITTED');
+  assert.equal(m.activations, 1);
+  assert.equal(m.submitted, 1);
+});
+
 test('an attachment-only or still-uploading draft is protected without fabricating a matching prompt', async t => {
   const r = await runtime(t);
   await r.init();
@@ -604,7 +769,8 @@ test('baseline read failure stops before composer work and never authorizes a bl
   const r = await runtime(t);
   const ask = r.request();
   const id = await guardGeminiAsk(ask);
-  await assert.rejects(recordGeminiBaseline({ url: () => priorUrl, evaluate: async () => {
+  await assert.rejects(recordGeminiBaseline({ url: () => priorUrl, evaluate: async fn => {
+    if (fn.name === 'readTabVisibility') return 'visible';
     throw new Error('Mock CDP interruption');
   } }, id), refused('PRE_SEND_UNVERIFIED'));
   const one = await r.stored(id);

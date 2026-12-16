@@ -96,19 +96,31 @@ class MockBrowserSession extends EventEmitter {
   }
 }
 
-function makeFixture(mode) {
+function makeFixture(mode, visibility = 'visible') {
   const session = new MockBrowserSession(mode);
+  let activations = 0;
   const rootHandle = {
     asElement() { return this; },
     dispose: async () => {},
     evaluate: async (_fn, arg) => arg.label instanceof RegExp
       ? undefined
       : { controls: [{ index: 0, label: 'Download file', visible: true, kind: 'file', action: 'click', natural: null }], images: [] },
-    $$: async () => [{ evaluate: async () => session.click() }],
+    $$: async () => [{ evaluate: async () => {
+      assert.equal(visibility, 'visible');
+      return session.click();
+    } }],
   };
   const page = {
     url: () => 'file:///fixture.html',
     isClosed: () => false,
+    async bringToFront() {
+      activations++;
+      visibility = 'visible';
+    },
+    async evaluate(fn) {
+      assert.equal(fn.name, 'readTabVisibility');
+      return visibility;
+    },
     evaluateHandle: async () => rootHandle,
   };
   const pageSession = new EventEmitter();
@@ -130,7 +142,8 @@ function makeFixture(mode) {
   session.pageSession = pageSession;
   const context = { pages: () => [page], newCDPSession: async () => pageSession };
   const browser = { contexts: () => [context], newBrowserCDPSession: async () => session, close: async () => {} };
-  return { session, pageSession, connect: async () => browser, hold: async () => ({ active: 0 }) };
+  return { session, pageSession, get activations() { return activations; },
+    connect: async () => browser, hold: async () => ({ active: 0 }) };
 }
 
 async function makeOpts(name, command = 'fetch') {
@@ -148,12 +161,20 @@ async function makeOpts(name, command = 'fetch') {
 try {
   const goldSha = createHash('sha256').update('gold-data').digest('hex');
 
+  const hiddenOpts = await makeOpts('hidden-tab');
+  const hidden = makeFixture('normal', 'hidden');
+  assert.equal((await execute({ ...hiddenOpts, inspect: true }, hidden)).code, 'INSPECT_OK');
+  assert.equal(hidden.activations, 0);
+  assert.equal((await execute(hiddenOpts, hidden)).code, 'FETCH_OK');
+  assert.equal(hidden.activations, 1);
+
   // 1. Frame lineage, foreign child quarantine, OOPIF parentFrameId, transient download popup
   for (const mode of ['child', 'foreign-child', 'oopif-parent', 'transient-page']) {
     const o = await makeOpts(mode);
     const f = makeFixture(mode);
     const j = await execute(o, f);
     assert.equal(j.code, 'FETCH_OK', `${mode} failed: ${JSON.stringify(j)}`);
+    assert.equal(f.activations, 0);
     assert.equal(j.restoredDefault, true);
     assert.equal(j.items[0].sha256, goldSha);
     assert.equal((await fs.stat(j.items[0].originalPath)).mode & 0o777, 0o600);

@@ -188,9 +188,9 @@ try {
 
   // 7. Release identifiers and failure instructions agree in the installed artifacts.
   const manifest = JSON.parse(await fs.readFile(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-  assert.equal(manifest.version, '0.1.2');
-  assert.match(launcherRes.stdout, /web-ai-relay v0\.1\.2/);
-  assert.match(canonicalText, /web-ai-relay v0\.1\.2/);
+  assert.equal(manifest.version, '0.1.3');
+  assert.match(launcherRes.stdout, /web-ai-relay v0\.1\.3/);
+  assert.match(canonicalText, /web-ai-relay v0\.1\.3/);
   assert.match(canonicalText, /正在发往网页 Gemini/);
   assert.doesNotMatch(canonicalText, /已发往网页 Gemini/);
   for (const code of ['RELAY_PRE_SEND_UNVERIFIED', 'RELAY_UPLOAD_INCOMPLETE', 'RELAY_DRAFT_PRESENT', 'RELAY_SUBMISSION_UNVERIFIED']) {

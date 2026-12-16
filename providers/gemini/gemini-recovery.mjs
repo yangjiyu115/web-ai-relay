@@ -59,20 +59,32 @@ function readGeminiDOM(s) {
   const previews = all(s.draftAttachment).filter(e => inComposer(e) && visible(e));
   // A preview component, its thumbnail, and its remove control describe one
   // attachment. Batch containers and native file inputs do not count as items.
-  const items = previews.filter(e => e.matches(s.attachmentItem) &&
-    !previews.some(parent => parent !== e && parent.matches(s.attachmentItem) && parent.contains(e)));
-  for (const image of all('file-preview-container img, [data-test-id*="attachment-preview"] img, [data-test-id*="file-preview"] img')) {
+  const batchContainers = '.uploader-file-preview-container, .attachment-preview-wrapper';
+  const candidates = previews.filter(e => e.matches(s.attachmentItem) && !e.matches(batchContainers));
+  const items = candidates.filter(e => !candidates.some(parent => parent !== e && parent.contains(e)));
+  const thumbnailSelectors = [
+    'file-preview-container img, [data-test-id*="attachment-preview"] img, [data-test-id*="file-preview"] img',
+    '.uploader-file-preview-container img, .attachment-preview-wrapper img, .file-preview-container img, .new-file-preview-container img',
+  ].join(', ');
+  for (const image of all(thumbnailSelectors)) {
     if (inComposer(image) && visible(image) && !items.some(item => item.contains(image))) items.push(image);
   }
+  const occurrences = new Map();
   const attachmentKeys = items.map(item => {
     const markers = [item, ...item.querySelectorAll('img, [title], [aria-label], [data-file-id], [data-attachment-id]')];
-    return JSON.stringify([item.tagName, item.textContent?.trim(), markers.map(e => [
+    const signature = [item.tagName, item.textContent?.trim(), markers.map(e => [
       e.getAttribute('data-file-id'), e.getAttribute('data-attachment-id'), e.getAttribute('title'),
       e.getAttribute('aria-label'), e.getAttribute('src'), e.getAttribute('alt'),
-    ])]);
+    ])];
+    const key = JSON.stringify(signature);
+    const occurrence = occurrences.get(key) || 0;
+    occurrences.set(key, occurrence + 1);
+    // Keep unique keys stable when an identical preview is added later.
+    return occurrence ? JSON.stringify([...signature, occurrence]) : key;
   });
   const fileInputs = all('input[type="file"]').filter(e => inComposer(e) && e.files?.length);
-  const hasDraftAttachment = previews.length > 0 || fileInputs.length > 0;
+  const hasDraftAttachment = items.length > 0 || fileInputs.length > 0 ||
+    previews.some(e => !e.matches(batchContainers) || !!e.textContent?.trim());
   const pendingUpload = all(s.uploadProgress).some(e => inComposer(e) && visible(e));
   const captcha = all('iframe[src*="recaptcha"], iframe[title*="recaptcha" i], iframe[src*="hcaptcha"], #captcha-form').some(visible);
   const notice = all('[role="alert"], [role="dialog"], [aria-modal="true"]').filter(visible).map(e => e.innerText || '').join('\n');
@@ -102,6 +114,7 @@ function readGeminiDOM(s) {
     '.cdk-visually-hidden', '.screen-reader-user-query-label', '[hidden]', '[aria-hidden="true"]',
     'button', '[role="button"]', 'mat-icon', 'svg', 'script', 'style',
     'attachment-card', 'uploaded-file', 'uploaded-file-preview', 'file-preview', '[data-attachment]',
+    'user-query-file-preview', '.query-file-preview',
     '.attachment-card', '.attachment-chip', '.uploaded-file', '.file-preview', '.image-preview',
     '[data-test-id*="attachment" i]', '[data-test-id*="file-preview" i]',
   ].join(', ');

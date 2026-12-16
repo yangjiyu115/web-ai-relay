@@ -19,9 +19,11 @@ const DEFAULT_REGEX = '^https://gemini\\.google\\.com/app(?:[/?#]|$)';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RETRY_WINDOW_MS = 30 * 60 * 1000;
 const SNAPSHOT_TIMEOUT_MS = 2000;
-const UPLOAD_TIMEOUT_MS = 15000;
+const TAB_ACTIVATION_TIMEOUT_MS = 2000;
+const UPLOAD_TIMEOUT_MS = 30000;
 const SEND_READY_TIMEOUT_MS = 5000;
 const SEND_RECEIPT_MS = 1500;
+const MEDIA_EXTENSION = /\.(?:png|jpe?g|webp|gif|bmp|avif|heic|heif|tiff?|svg|ico|mp4|mov|webm|m4v|avi|mkv|mpe?g|ogv|3gp|wmv)$/i;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const run = (cmd, args, timeout = 20000) =>
   execFileSync(cmd, args, { encoding: 'utf8', timeout, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -115,10 +117,21 @@ const OBSERVATION = Object.freeze({
   user: SELECTORS.user, assistant: SELECTORS.assistant, generating: SELECTORS.generating,
   fileRegion: SELECTORS.fileRegion, videoRegion: SELECTORS.videoRegion,
   editor: 'rich-textarea .ql-editor, [role="textbox"][contenteditable="true"], div.ql-editor[contenteditable="true"], textarea',
-  composer: 'input-container, .input-area-container, .input-area, .text-input-field, rich-textarea, [data-test-id="composer"], [data-test-id="input-container"]',
-  draftAttachment: 'uploaded-file, uploaded-file-preview, file-preview, file-preview-container, .uploaded-file, .file-preview, .image-preview, .attachment-chip, [data-test-id*="attachment-preview"], [data-test-id*="file-preview"], [data-test-id="uploaded-file"], button[aria-label^="Remove file" i], button[aria-label^="Remove attachment" i], button[aria-label^="Remove image" i], button[aria-label^="移除文件"], button[aria-label^="移除附件"], button[aria-label^="移除图片"]',
-  attachmentItem: 'uploaded-file, uploaded-file-preview, file-preview, .uploaded-file, .file-preview, .image-preview, .attachment-chip, [data-test-id*="attachment-preview"]:not([data-test-id$="container"]), [data-test-id*="file-preview"]:not([data-test-id$="container"]), [data-test-id="uploaded-file"]',
-  uploadProgress: 'upload-spinner, [role="progressbar"], uploaded-file[aria-busy="true"], [data-uploading="true"]',
+  composer: 'input-area-v2, input-container, .input-area-container, .input-area, .text-input-field, rich-textarea, [data-test-id="composer"], [data-test-id="input-container"]',
+  draftAttachment: [
+    'uploaded-file, uploaded-file-preview, file-preview, file-preview-container, .uploaded-file, .file-preview, .image-preview, .attachment-chip',
+    'uploader-file-preview, .uploader-file-preview, .uploader-file-preview-container, .attachment-preview-wrapper',
+    '.file-preview-container, .new-file-preview-container, .preview-image-button, button.cancel-button',
+    '[data-test-id*="attachment-preview"], [data-test-id*="file-preview"], [data-test-id="uploaded-file"]',
+    'button[aria-label^="Remove file" i], button[aria-label^="Remove attachment" i], button[aria-label^="Remove image" i]',
+    'button[aria-label^="移除文件"], button[aria-label^="移除附件"], button[aria-label^="移除图片"]',
+  ].join(', '),
+  attachmentItem: [
+    'uploaded-file, uploaded-file-preview, file-preview, .uploaded-file, .file-preview, .image-preview, .attachment-chip',
+    'uploader-file-preview, .uploader-file-preview, .file-preview-container, .new-file-preview-container, .preview-image-button',
+    '[data-test-id*="attachment-preview"]:not([data-test-id$="container"]), [data-test-id*="file-preview"]:not([data-test-id$="container"]), [data-test-id="uploaded-file"]',
+  ].join(', '),
+  uploadProgress: 'upload-spinner, [role="progressbar"], uploaded-file[aria-busy="true"], [data-uploading="true"], mat-progress-spinner, .mat-mdc-progress-spinner',
   sendButton: 'gem-icon-button.send-button.has-input button:not([disabled]):not([aria-disabled="true"])',
   historyDisabled: '[data-history-disabled="true"], [data-test-id="history-disabled"], [data-test-id="temporary-chat-indicator"]',
   emptyHistory: '[data-test-id="empty-conversation-list"], [data-test-id="no-recent-chats"], [data-sidebar-empty="true"]',
@@ -399,6 +412,24 @@ async function bounded(work, ms) {
   } finally { clearTimeout(timer); }
 }
 
+async function ensureGeminiTabVisible(page) {
+  const url = page.url();
+  const deadline = Date.now() + TAB_ACTIVATION_TIMEOUT_MS;
+  const remaining = () => Math.max(0, deadline - Date.now());
+  const visibility = () => bounded(page.evaluate(function readTabVisibility() {
+    return document.visibilityState;
+  }), Math.max(1, remaining())).catch(() => fail('TAB_NOT_VISIBLE'));
+  if (await visibility() !== 'hidden') return;
+  const tab = typeof page.bringToFront === 'function' ? page : page.page;
+  if (!tab?.bringToFront || page.url() !== url || !remaining()) fail('TAB_NOT_VISIBLE');
+  await bounded(tab.bringToFront(), remaining()).catch(() => fail('TAB_NOT_VISIBLE'));
+  while (remaining() && page.url() === url) {
+    if (await visibility() === 'visible' && page.url() === url) return;
+    await sleep(Math.min(50, remaining()));
+  }
+  fail('TAB_NOT_VISIBLE');
+}
+
 async function snapshot(page, extra = {}, timeout = SNAPSHOT_TIMEOUT_MS) {
   const url = page.url();
   const gate = urlGate(url);
@@ -427,6 +458,10 @@ function spendResend(a, proof) {
     resendCount: 1, resendAt: Date.now(), resendProof: proof, dropVerified: null,
     reloadedAfterSend: false, lastProgressHash: null, stagnantChecks: 0,
   });
+}
+
+function unusedResend(a) {
+  return a.resendCount >= 1 && !submissionUnverified(a) && !a.serverConfirmed && !a.observedConversationId;
 }
 
 async function reserveResend(o, attempt, proof) {
@@ -551,7 +586,8 @@ async function geminiDraftPresent(page) {
   return !s || !!hasComposerDraft(s);
 }
 
-async function readAskPage(page, o, attempt, checkSend) {
+async function readAskPage(page, o, attempt, { checkSend, activateTab = false } = {}) {
+  if (activateTab && o.allowed.test(page.url())) await ensureGeminiTabVisible(page);
   const s = await snapshot(page, { baseline: true, legacyAnchor: needsLegacyAnchor(attempt), checkSend }).catch(() => null);
   if (s?.gate) fail(s.gate);
   if (!s?.editorReady || !o.allowed.test(s.url) || s.generating) fail('PRE_SEND_UNVERIFIED');
@@ -566,12 +602,36 @@ async function loadAskAttempt(o, attemptId) {
   return a;
 }
 
+async function releaseUnusedResend(page, o, attempt) {
+  const s = await snapshot(page, { baseline: true, legacyAnchor: needsLegacyAnchor(attempt) });
+  if (s.gate || s.url !== page.url() || !o.allowed.test(s.url)) return;
+  const proof = absenceProof(attempt, s);
+  if (!proof || proof !== attempt.resendProof) return;
+  await editAttempts(o, data => {
+    const current = data.attempts.find(a => a.attemptId === attempt.attemptId && attemptFor(o, a));
+    if (!current || !unusedResend(current) || current.resendProof !== proof) return;
+    // Retire the failed dispatch ID so a late caller cannot claim its gesture.
+    current.attemptId = randomUUID();
+    Object.assign(current, {
+      resendCount: 0, resendProof: null, dropVerified: proof, reloadedAfterSend: true,
+      preparedHistoryHash: null, attachmentBatchHash: null,
+    });
+    if (data.active[o.cdp] === attempt.attemptId) data.active[o.cdp] = current.attemptId;
+  });
+}
+
+async function preSendFailure(page, o, attempt, error) {
+  if (attempt && unusedResend(attempt)) await releaseUnusedResend(page, o, attempt).catch(() => {});
+  return guardError(error, page.url());
+}
+
 // Capture history on the selected page before any tool or upload mutates it.
 async function recordGeminiBaseline(page, attemptId) {
   const o = options(['check']);
+  let a;
   try {
-    const a = await loadAskAttempt(o, attemptId);
-    const s = await readAskPage(page, o, a);
+    a = await loadAskAttempt(o, attemptId);
+    const s = await readAskPage(page, o, a, { activateTab: true });
     if (hasComposerDraft(s)) fail('DRAFT_PRESENT');
     let baseline = {};
     if (a.resendCount > 0) {
@@ -583,11 +643,11 @@ async function recordGeminiBaseline(page, attemptId) {
     }
     await updateAttempt(o, a, { ...baseline, preparedHistoryHash: historyHash(s), attachmentBatchHash: null }, true);
     await atomicJSON(path.join(o.state, 'last-used.json'), { ts: Date.now(), url: s.url }).catch(() => {});
-  } catch (e) { throw guardError(e, page.url()); }
+  } catch (e) { throw await preSendFailure(page, o, a, e); }
 }
 
-async function preparedAskPage(page, o, a, checkSend) {
-  const s = await readAskPage(page, o, a, checkSend);
+async function preparedAskPage(page, o, a, observation) {
+  const s = await readAskPage(page, o, a, observation);
   if (a.resendCount > 0) {
     const updated = await observeConversation(o, a, s);
     if (updated.observedConversationId) fail('OBSERVED_CONVERSATION_EXISTS');
@@ -599,12 +659,13 @@ async function preparedAskPage(page, o, a, checkSend) {
 
 async function verifyGeminiPreSend(page, attemptId, { filled = false } = {}) {
   const o = options(['check']);
+  let a;
   try {
-    const a = await loadAskAttempt(o, attemptId);
+    a = await loadAskAttempt(o, attemptId);
     const s = await preparedAskPage(page, o, a);
     requireSendDraft(a, s, filled);
     return s;
-  } catch (e) { throw guardError(e, page.url()); }
+  } catch (e) { throw await preSendFailure(page, o, a, e); }
 }
 
 function requireSendDraft(a, s, filled) {
@@ -612,15 +673,29 @@ function requireSendDraft(a, s, filled) {
   if (!attachmentsMatch(a, s)) fail(a.expectedAttachments ? 'UPLOAD_INCOMPLETE' : 'DRAFT_PRESENT');
 }
 
+async function findUploadSlot(page, file, fallback) {
+  const input = 'input[type="file"]';
+  const media = '[accept*="image/"]';
+  const selectors = MEDIA_EXTENSION.test(path.extname(file))
+    ? [`uploader > ${input}${media}`, `${input}${media}`]
+    : [`uploader > ${input}:not(${media})`, `images-files-uploader ${input}`];
+  for (const selector of selectors) {
+    if (await page.count(selector) === 1) return { selector, missing: false };
+  }
+  const count = await page.count(fallback);
+  return { selector: count === 1 ? fallback : null, missing: count === 0 };
+}
+
 async function uploadGeminiAttachments(page, attemptId, files, menu, { now = Date.now, sleep: wait = sleep } = {}) {
   const o = options(['check']);
+  let a;
   try {
-    const a = await loadAskAttempt(o, attemptId);
+    a = await loadAskAttempt(o, attemptId);
     if (!files.length || files.length !== a.expectedAttachments || attachmentHash(files) !== a.attachmentIntent) {
       fail('UPLOAD_INCOMPLETE');
     }
     await Promise.all(files.map(file => fs.access(file))).catch(() => fail('UPLOAD_INCOMPLETE'));
-    const initial = await preparedAskPage(page, o, a);
+    const initial = await preparedAskPage(page, o, a, { activateTab: true });
     if (hasComposerDraft(initial)) fail('DRAFT_PRESENT');
     let previous = [];
     let ownMenu = false;
@@ -633,20 +708,23 @@ async function uploadGeminiAttachments(page, attemptId, files, menu, { now = Dat
       const batchDeadline = now() + UPLOAD_TIMEOUT_MS * files.length;
       for (const file of files) {
         const deadline = Math.min(batchDeadline, now() + UPLOAD_TIMEOUT_MS);
-        if (await page.count(menu.selector) === 0 && !await menu.isOpen()) {
+        let slot = await findUploadSlot(page, file, menu.selector);
+        if (slot.missing && !await menu.isOpen()) {
           if (!await menu.toggle()) fail('UPLOAD_INCOMPLETE');
           ownMenu = true;
+          slot = await findUploadSlot(page, file, menu.selector);
         }
-        while (now() < deadline && await page.count(menu.selector) === 0) {
+        while (slot.missing && now() < deadline) {
           await read();
           await wait(Math.min(200, Math.max(0, deadline - now())));
+          slot = await findUploadSlot(page, file, menu.selector);
         }
         const before = await read();
         if (before.pendingUpload || attachmentHash(before.attachmentKeys) !== attachmentHash(previous) ||
             (!previous.length && before.hasDraftAttachment)) fail('UPLOAD_INCOMPLETE');
         const remaining = deadline - now();
-        if (remaining <= 0 || await page.count(menu.selector) !== 1 ||
-            !await page.setInputFiles(menu.selector, [file], remaining).catch(() => false)) fail('UPLOAD_INCOMPLETE');
+        if (remaining <= 0 || !slot.selector || await page.count(slot.selector) !== 1 ||
+            !await page.setInputFiles(slot.selector, [file], remaining).catch(() => false)) fail('UPLOAD_INCOMPLETE');
         let observed;
         while (now() < deadline) {
           const s = await read();
@@ -674,7 +752,7 @@ async function uploadGeminiAttachments(page, attemptId, files, menu, { now = Dat
     const batchHash = attachmentHash(previous);
     if (final.pendingUpload || attachmentHash(final.attachmentKeys) !== batchHash) fail('UPLOAD_INCOMPLETE');
     await updateAttempt(o, a, { attachmentBatchHash: batchHash });
-  } catch (e) { throw guardError(e, page.url()); }
+  } catch (e) { throw await preSendFailure(page, o, a, e); }
 }
 
 async function waitGeminiReceipt(page, a, before, { now = Date.now, sleep: wait = sleep }) {
@@ -700,16 +778,18 @@ async function sendGeminiAttachmentPrompt(page, attemptId, prompt, deps = {}) {
   const o = options(['check']);
   const now = deps.now || Date.now;
   const wait = deps.sleep || sleep;
+  let beforeClaim;
   try {
     const a = await loadAskAttempt(o, attemptId);
-    const initial = await preparedAskPage(page, o, a);
+    beforeClaim = a;
+    const initial = await preparedAskPage(page, o, a, { activateTab: true });
     if (!a.expectedAttachments || promptHash(prompt) !== a.promptHash) fail('PRE_SEND_UNVERIFIED');
     requireSendDraft(a, initial, false);
     if (!await page.fill([OBSERVATION.editor], prompt, SEND_READY_TIMEOUT_MS).catch(() => false)) fail('PRE_SEND_UNVERIFIED');
     const deadline = now() + SEND_READY_TIMEOUT_MS;
     let ready;
     while (now() < deadline) {
-      const s = await preparedAskPage(page, o, a, true);
+      const s = await preparedAskPage(page, o, a, { checkSend: true });
       requireSendDraft(a, s, true);
       if (s.sendReady) {
         ready = s;
@@ -718,6 +798,7 @@ async function sendGeminiAttachmentPrompt(page, attemptId, prompt, deps = {}) {
       await wait(Math.min(100, Math.max(0, deadline - now())));
     }
     if (!ready) fail('PRE_SEND_UNVERIFIED');
+    beforeClaim = null;
     await claimSubmission(o, attemptId);
     // This evaluation checks the same conversation, draft and live button in
     // the same browser task as the click. A lost evaluation reply is ambiguous.
@@ -725,10 +806,14 @@ async function sendGeminiAttachmentPrompt(page, attemptId, prompt, deps = {}) {
       .catch(() => fail('SUBMISSION_UNVERIFIED'));
     if (clicked !== true) fail(clicked?.gate || 'PRE_SEND_UNVERIFIED');
     await waitGeminiReceipt(page, a, ready, deps);
-  } catch (e) { throw guardError(e, page.url()); }
+  } catch (e) { throw await preSendFailure(page, o, beforeClaim, e); }
 }
 
 async function submitDraft(page, o, result, attempt, deps) {
+  const url = page.url();
+  if (attempt && o.allowed.test(url) && (o.conversation === undefined || o.conversation === url)) {
+    await ensureGeminiTabVisible(page);
+  }
   const initial = await snapshot(page, { checkSend: true });
   result.conversationUrl = initial.url;
   if (initial.gate) fail(initial.gate);
@@ -1332,6 +1417,15 @@ async function execute(o, deps = {}) {
         }
       }
       await fs.rm(lock.dirty, { force: true });
+      if (await exists(path.join(o.state, 'gemini-attempts.json'))) {
+        await editAttempts(o, data => {
+          data.attempts = data.attempts.filter(a => {
+            if (a.cdp !== o.cdp || !unusedResend(a)) return true;
+            if (data.active[o.cdp] === a.attemptId) delete data.active[o.cdp];
+            return false;
+          });
+        });
+      }
       result.ok = true;
       result.code = 'RESET_OK';
     } else if (checking) {
@@ -1368,6 +1462,7 @@ async function execute(o, deps = {}) {
     } else {
       browser = await connect(o.cdp);
       const { context, page } = await selectPage(browser, o, result);
+      if (!o.inspect) await ensureGeminiTabVisible(page);
       const deadline = Date.now() + o.timeout;
       root = await scope(page, o, deadline);
       const found = await discover(root, o, !o.inspect);

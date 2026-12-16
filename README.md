@@ -1,7 +1,7 @@
 # web-ai-relay
 
 > **让本地 AI 助手（Orca / Claude Code / Codex / Antigravity / CodeBuddy 等）通过标准化 Skill，安全调用本机已登录的网页版 AI（v1：macOS + 网页 Gemini）**  
-> *A Web AI relay toolkit and Agent Skill suite built on top of [YosefHayim/ai-browser-bridge](https://github.com/YosefHayim/ai-browser-bridge) (MIT). v0.1.2 supports verified multi-file uploads and single-click attachment sends alongside official media downloads, timeout recovery, and one-command Skill installation.*
+> *A Web AI relay toolkit and Agent Skill suite built on top of [YosefHayim/ai-browser-bridge](https://github.com/YosefHayim/ai-browser-bridge) (MIT). v0.1.3 routes images, videos, and documents to their Gemini upload slots and verifies each preview before a single send click.*
 
 `web-ai-relay` 将你本机已手动登录的独立隔离 Chrome 网页 AI 会话，封装为安全受控的本地 CLI 与标准化 Agent Skill，供 **Orca / Claude Code / Codex / Antigravity / CodeBuddy** 等本地 Agent 按用户明确指令转问，并忠实传回网页回复与官方生成附件（图片 / Word 文档 / 视频）。
 
@@ -29,7 +29,7 @@
 - **高可靠 Gemini 媒体与状态引擎（`providers/gemini/gemini-media.mjs`）**
   - **官方两步下载管线**：支持 `image`（原图 + `sips` `≤4 MB` 展示副本）、`file`（Word `.docx` 卡片 `Export → Download` 与瞬时弹窗门控，以及 PDF/XLSX/PPTX/ZIP/CSV/TXT/MD/JSON）、`video`（`.mp4`/`.mov`/`.webm` 与 OOPIF `parentFrameId` 谱系追踪），落盘 `0600` 权限与 SHA-256 校验。
   - **60 秒闲置保活预热（`--reload-if-idle 60`）**：超时自动静默刷新，检测到草稿或正在生成时自动跳过。
-  - **带附件发送与核验**。上传前记录实际会话，逐张核对输入框预览。全部就绪后点击一次发送。约 1.5 秒内无回执时返回 `RELAY_SUBMISSION_UNVERIFIED`，用 `media check --json` 只读核验。只有在证明未跨过发送边界且机器明确允许时，才可补发一次或提交现有草稿。
+  - **带附件发送与核验**。上传前记录实际会话，每份附件最多等待 30 秒就绪并核对输入框预览。全部就绪后点击一次发送。约 1.5 秒内无回执时返回 `RELAY_SUBMISSION_UNVERIFIED`，用 `media check --json` 只读核验。只有在证明未跨过发送边界且机器明确允许时，才可补发一次或提交现有草稿。
   - **故障隔离与恢复**：外源下载自动隔离留证，异常退出留存 `media-dirty.json` 并在下次取件前强制 `media reset` 恢复默认下载行为。
 - **只读 DOM 健康探针（`diagnostics/gemini-dom-probe.mjs`）**
   - 零点击、零跳转、零抢焦点，一键巡检输入框、模型按钮、侧边栏与下载控件选择器健康度。
@@ -108,7 +108,7 @@ node scripts/install.mjs --skills agents,claude,antigravity,codex
 ```
 
 更多详细步骤、环境变量与排障方法请查看 [docs/MACOS-QUICKSTART.md](docs/MACOS-QUICKSTART.md)。
-升级到 v0.1.2 时，应用补丁后需要重启桥接 `hold` 进程，以加载同一上游版本内的新代码。
+升级到 v0.1.3 时，安装后需要重启桥接 `hold` 进程，以加载新版 Gemini 上传和恢复逻辑。
 
 ---
 
