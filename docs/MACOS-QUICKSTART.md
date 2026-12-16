@@ -1,6 +1,6 @@
 # macOS 快速上手与排障指南
 
-本指南帮助你在 macOS 上安装和使用 `web-ai-relay` v0.1.3（Web Gemini）。
+本指南帮助你在 macOS 上安装和使用 `web-ai-relay` v0.1.4（Web Gemini）。
 
 ---
 
@@ -51,7 +51,7 @@ node scripts/install.mjs \
 
 > 如需在离线环境测试安装器，可附加 `--no-npm` 跳过 npm 下载与补丁步骤。
 
-升级到 v0.1.3 时，先等正在运行的请求和取件结束，再执行安装。安装后需要重启桥接 `hold` 进程以加载新版 Gemini 上传和恢复逻辑。停止该运行时的 `hold` 后，下次 `ask` 会启动新版。保留原隔离 Chrome 窗口、登录态和状态目录。
+升级到 v0.1.4 时，先等正在运行的请求和取件结束，再执行安装。安装后需要重启桥接 `hold` 进程以加载新版 Gemini 恢复逻辑。停止该运行时的 `hold` 后，下次 `ask` 会启动新版。保留原隔离 Chrome 窗口、登录态和状态目录。
 
 ---
 
@@ -94,6 +94,8 @@ node scripts/install.mjs \
 # 7) 停止隔离 Chrome 进程
 ~/.local/bin/web-ai-relay chrome stop
 ```
+
+`media fetch --kind image` 优先使用图片卡片上的下载按钮。新版卡片使用 `More options → Download` 取原图。
 
 ---
 

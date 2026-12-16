@@ -8,6 +8,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
+import vm from 'node:vm';
+import { crc32, deflateSync } from 'node:zlib';
 import { options, execute } from '../providers/gemini/gemini-media.mjs';
 
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'web-ai-relay-media-cdp-'));
@@ -37,7 +39,7 @@ class MockBrowserSession extends EventEmitter {
     }
     return {};
   }
-  async click() {
+  async click(filename = 'unit.txt', content = Buffer.from('gold-data')) {
     let frameId = 'fixture-frame';
     if (this.mode === 'child' || this.mode === 'foreign-child') {
       this.pageSession.emit('Page.frameAttached', { frameId: 'own-child', parentFrameId: 'fixture-nested' });
@@ -65,12 +67,12 @@ class MockBrowserSession extends EventEmitter {
       });
       frameId = 'transient-dl';
     }
-    this.emit('Browser.downloadWillBegin', { guid: this.guid, frameId, suggestedFilename: 'unit.txt', url: 'blob:fixture' });
+    this.emit('Browser.downloadWillBegin', { guid: this.guid, frameId, suggestedFilename: filename, url: 'blob:fixture' });
     if (this.mode === 'transient-page') {
       this.emit('Target.targetDestroyed', { targetId: 'transient-dl' });
     }
     await fs.writeFile(path.join(this.dir, this.guid + '.crdownload'), 'x');
-    this.emit('Browser.downloadProgress', { guid: this.guid, state: 'inProgress', totalBytes: 9, receivedBytes: 1 });
+    this.emit('Browser.downloadProgress', { guid: this.guid, state: 'inProgress', totalBytes: content.length, receivedBytes: 1 });
     if (this.mode === 'cancel') {
       this.timers.push(setTimeout(() => this.emit('Browser.downloadProgress', { guid: this.guid, state: 'canceled', totalBytes: 9, receivedBytes: 1 }), 25));
       return;
@@ -87,9 +89,9 @@ class MockBrowserSession extends EventEmitter {
       }, 420));
       return;
     }
-    await fs.writeFile(path.join(this.dir, this.guid), 'gold-data');
+    await fs.writeFile(path.join(this.dir, this.guid), content);
     await fs.unlink(path.join(this.dir, this.guid + '.crdownload'));
-    this.emit('Browser.downloadProgress', { guid: this.guid, state: 'completed', totalBytes: 9, receivedBytes: 9 });
+    this.emit('Browser.downloadProgress', { guid: this.guid, state: 'completed', totalBytes: content.length, receivedBytes: content.length });
   }
   async detach() {
     for (const t of this.timers) clearTimeout(t);
@@ -142,8 +144,153 @@ function makeFixture(mode, visibility = 'visible') {
   session.pageSession = pageSession;
   const context = { pages: () => [page], newCDPSession: async () => pageSession };
   const browser = { contexts: () => [context], newBrowserCDPSession: async () => session, close: async () => {} };
-  return { session, pageSession, get activations() { return activations; },
+  return { session, page, pageSession, get activations() { return activations; },
     connect: async () => browser, hold: async () => ({ active: 0 }) };
+}
+
+function fixtureElement(tag, { selectors = [], attrs = {}, children = [], text = '', ...props } = {}) {
+  const node = {
+    tagName: tag.toUpperCase(), isConnected: true,
+    get textContent() { return text + children.map(child => child.textContent).join(''); },
+    getAttribute: name => attrs[name] ?? null,
+    hasAttribute: name => Object.hasOwn(attrs, name),
+    getClientRects() { return this.hidden ? [] : [{}]; },
+    dispatchEvent() {},
+    matches(query) {
+      return query.split(',').some(part => {
+        const [rule, descendant] = part.trim().split(/\s+/, 2);
+        if (descendant) return this.matches(descendant) && !!this.parentElement?.closest(rule);
+        return rule === tag || selectors.includes(rule) || (attrs.id && rule === `#${attrs.id}`);
+      });
+    },
+    closest(query) { return this.matches(query) ? this : this.parentElement?.closest(query) || null; },
+    contains(other) { return this === other || children.some(child => child.contains(other)); },
+    querySelectorAll(query) {
+      return children.flatMap(child => [...(child.matches(query) ? [child] : []), ...child.querySelectorAll(query)]);
+    },
+    querySelector(query) { return this.querySelectorAll(query)[0] || null; },
+    ...props,
+  };
+  for (const child of children) child.parentElement = node;
+  return node;
+}
+
+function mockReplyDOM(page, root, overlay, press) {
+  const body = fixtureElement('body', { children: [root, overlay] });
+  const runDOM = (fn, ...args) => vm.runInNewContext(`(${fn.toString()})(...args)`, {
+    args, window: {}, MouseEvent: class {},
+    document: { visibilityState: 'visible', querySelectorAll: selector => body.querySelectorAll(selector),
+      getElementById: id => body.querySelector(`#${id}`) },
+    getComputedStyle: () => ({ visibility: 'visible', display: 'block', opacity: '1' }),
+  });
+  const rootHandle = {
+    asElement() { return this; },
+    dispose: async () => {},
+    evaluate: async (fn, arg) => structuredClone(runDOM(fn, root, arg.handles
+      ? { ...arg, handles: arg.handles.map(handle => handle.element) } : arg)),
+    $$: async selector => root.querySelectorAll(selector).map(el => ({
+      element: el,
+      evaluate: async (fn, arg) => runDOM(fn, el, arg === rootHandle ? root : { ...arg, r: root }),
+    })),
+  };
+  Object.assign(page, {
+    evaluate: async (fn, arg) => runDOM(fn, arg),
+    evaluateHandle: async () => rootHandle,
+    keyboard: { press },
+  });
+}
+
+function imagePng(width, height) {
+  const chunk = (name, data) => {
+    const header = Buffer.alloc(8);
+    header.writeUInt32BE(data.length);
+    header.write(name, 4);
+    const checksum = Buffer.alloc(4);
+    checksum.writeUInt32BE(crc32(Buffer.concat([header.subarray(4), data])));
+    return Buffer.concat([header, data, checksum]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // Eight-bit grayscale.
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(Buffer.alloc((width + 1) * height))), chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function imageCardFixture({ direct = false, expanded = false, hasDownload = true, thumbnail = false } = {}) {
+  const fixture = makeFixture('normal');
+  const actions = [];
+  const icon = name => fixtureElement('mat-icon', { selectors: ['mat-icon[fonticon]', `mat-icon[fonticon="${name}"]`], attrs: { fonticon: name } });
+  const menuItem = (text, name, click, attrs = {}) => fixtureElement('button', {
+    selectors: ['[role="menuitem"]', 'button[role="menuitem"]'], text, children: [icon(name)], click,
+    attrs: { role: 'menuitem', ...attrs },
+  });
+  const download = source => {
+    actions.push(source);
+    return fixture.session.click('fixture.png', imagePng(640, 800));
+  };
+  const menuId = 'mat-menu-panel-fixture';
+  const menu = fixtureElement('div', { selectors: ['[role="menu"]'], attrs: { id: menuId, role: 'menu' }, hidden: !expanded, children: [
+    menuItem('Copy', 'content_copy', () => actions.push('copy')),
+    menuItem('Share', 'share', () => actions.push('share')),
+    menuItem('Animate', 'movie', () => actions.push('animate')),
+    menuItem('Download to Drive', 'download', () => actions.push('drive'), { value: 'download' }),
+    menuItem('Download video', 'movie', () => actions.push('video')),
+    ...(hasDownload ? [menuItem('Download', 'download', () => download('menu-download'))] : []),
+  ] });
+  const attrs = { 'aria-label': 'More options', 'aria-haspopup': 'menu', 'aria-expanded': String(expanded) };
+  if (expanded) attrs['aria-controls'] = menuId;
+  const more = fixtureElement('button', { attrs, children: [icon('more_horiz')], click() {
+    actions.push('image-more');
+    menu.hidden = !menu.hidden;
+    attrs['aria-expanded'] = String(!menu.hidden);
+  } });
+  const card = fixtureElement('single-image', {
+    selectors: ['.generated-image', 'single-image.generated-image', '.luminous-layout'],
+    attrs: { class: 'generated-image large luminous-layout' },
+    children: [
+      fixtureElement('img', { naturalWidth: thumbnail ? 32 : 320, naturalHeight: thumbnail ? 40 : 400 }),
+      fixtureElement('button', { attrs: { 'aria-label': 'Edit image' } }),
+      fixtureElement('gem-icon-button', { selectors: ['.on-hover-button'], children: [more] }),
+      ...(direct ? [fixtureElement('button', { attrs: { 'aria-label': 'Download' }, click: () => download('direct-download') })] : []),
+    ],
+  });
+  const toolbarMore = fixtureElement('button', {
+    attrs: { 'aria-label': 'Show more options', 'aria-haspopup': 'menu' }, children: [icon('more_horiz')],
+    click: () => actions.push('reply-more'),
+  });
+  const root = fixtureElement('model-response', { children: [card, toolbarMore] });
+  const overlay = fixtureElement('div', { selectors: ['.cdk-overlay-container'], children: [menu] });
+  mockReplyDOM(fixture.page, root, overlay, async key => {
+    actions.push(key);
+    menu.hidden = true;
+    attrs['aria-expanded'] = 'false';
+  });
+  return { ...fixture, actions, menu };
+}
+
+function exportCardFixture() {
+  const fixture = makeFixture('normal');
+  const actions = [];
+  const menu = fixtureElement('gem-menu', { selectors: ['gem-menu[role="menu"][data-visible="true"]'], hidden: true, children: [
+    fixtureElement('gem-menu-item', { selectors: ['[role="menuitem"]', 'gem-menu-item[role="menuitem"]'],
+      attrs: { role: 'menuitem', leadingicon: 'download' }, text: 'Download a copy', click() {
+        actions.push('file-download');
+        return fixture.session.click();
+      } }),
+  ] });
+  const button = fixtureElement('button', { text: 'Export', attrs: { 'aria-haspopup': 'true' }, click() {
+    actions.push('export');
+    menu.hidden = false;
+  } });
+  const root = fixtureElement('model-response', { children: [fixtureElement('generated-file', { children: [button] })] });
+  mockReplyDOM(fixture.page, root, menu, async key => {
+    actions.push(key);
+    menu.hidden = true;
+  });
+  return { ...fixture, actions };
 }
 
 async function makeOpts(name, command = 'fetch') {
@@ -167,6 +314,52 @@ try {
   assert.equal(hidden.activations, 0);
   assert.equal((await execute(hiddenOpts, hidden)).code, 'FETCH_OK');
   assert.equal(hidden.activations, 1);
+
+  const imageOpts = { ...await makeOpts('image-menu'), kind: 'image', timeout: 5000 };
+  const imageMenu = imageCardFixture();
+  const inspected = await execute({ ...imageOpts, inspect: true }, imageMenu);
+  assert.equal(inspected.code, 'INSPECT_OK');
+  assert.deepEqual(inspected.inspect.controls.map(({ label, action, region, menuId }) => ({ label, action, region, menuId })), [
+    { label: 'More options', action: 'image-menu-download', region: 'SINGLE-IMAGE', menuId: null },
+  ]);
+  assert.deepEqual(imageMenu.actions, []);
+  const image = await execute(imageOpts, imageMenu);
+  assert.equal(image.code, 'FETCH_OK', JSON.stringify(image));
+  assert.deepEqual(image.natural, { width: 320, height: 400 });
+  assert.deepEqual([image.width, image.height], [640, 800]);
+  assert.equal(image.items.length, 1);
+  assert.equal(image.restoredDefault, true);
+  assert.deepEqual(imageMenu.actions, ['image-more', 'menu-download', 'Escape']);
+
+  const directImage = imageCardFixture({ direct: true });
+  const direct = await execute(imageOpts, directImage);
+  assert.equal(direct.code, 'FETCH_OK', JSON.stringify(direct));
+  assert.deepEqual(direct.inspect.controls.map(control => control.action), ['click']);
+  assert.deepEqual(directImage.actions, ['direct-download']);
+
+  const expanded = imageCardFixture({ expanded: true });
+  const fromExpanded = await execute(imageOpts, expanded);
+  assert.equal(fromExpanded.code, 'FETCH_OK', JSON.stringify(fromExpanded));
+  assert.equal(fromExpanded.inspect.controls[0].menuId, 'mat-menu-panel-fixture');
+  assert.deepEqual(expanded.actions, ['menu-download', 'Escape']);
+
+  const unrelatedItems = imageCardFixture({ hasDownload: false });
+  const noDownload = await execute(imageOpts, unrelatedItems);
+  assert.equal(noDownload.code, 'NO_DOWNLOAD_CONTROL');
+  assert.equal(noDownload.restoredDefault, true);
+  assert.deepEqual(unrelatedItems.actions, ['image-more', 'Escape']);
+  assert.equal(unrelatedItems.menu.hidden, true);
+
+  const smallImage = imageCardFixture({ thumbnail: true });
+  assert.equal((await execute(imageOpts, smallImage)).code, 'NO_DOWNLOAD_CONTROL');
+  assert.deepEqual(smallImage.actions, []);
+
+  const exportFile = exportCardFixture();
+  const exported = await execute(await makeOpts('file-export-menu'), exportFile);
+  assert.equal(exported.code, 'FETCH_OK', JSON.stringify(exported));
+  assert.equal(exported.inspect.controls[0].action, 'export-menu-download');
+  assert.equal(exported.sha256, goldSha);
+  assert.deepEqual(exportFile.actions, ['export', 'file-download', 'Escape']);
 
   // 1. Frame lineage, foreign child quarantine, OOPIF parentFrameId, transient download popup
   for (const mode of ['child', 'foreign-child', 'oopif-parent', 'transient-page']) {
@@ -279,7 +472,7 @@ try {
   assert.equal(videoOpts.max, 256 * 1024 * 1024);
   assert.ok(videoOpts.out.startsWith(path.join(temp, 'custom-out')));
 
-  console.log('PASS media-cdp.test.mjs (frame lineage, OOPIF, transient popup, stall/cancel, dirty/reset, foreign quarantine, options gates).');
+  console.log('PASS media-cdp.test.mjs (image menu and direct download, frame lineage, OOPIF, transient popup, stall/cancel, dirty/reset, foreign quarantine, options gates).');
 } finally {
   await fs.rm(temp, { recursive: true, force: true });
 }

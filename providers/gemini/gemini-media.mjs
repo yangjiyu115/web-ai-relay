@@ -108,7 +108,9 @@ const SELECTORS = Object.freeze({
   control: 'button, a[download], a[target="_blank"], [role="button"]',
   label: /^(?:download(?: (?:original(?: image)?|full[- ]size(?: image)?|image|file|attachment|document|video|mp4|webm|mov|docx|word|xlsx|pptx|png|pdf))?|下载(?:原图|图片|文件|附件|文档|视频|影片|完整尺寸(?:图片)?|高清(?:图片)?)?|下載(?:原圖|圖片|檔案|附件|文件|影片|視頻)?)$/i,
   exportMenuLabel: /^(?:export|导出|匯出|導出)$/i,
+  imageMoreMenuLabel: /^(?:more options|更多选项|更多選項|更多)$/i,
   region: 'figure, generated-image, .generated-image, generated-file, generated-file-senna-preview, generated-video, .generated-video, .video-container, attachment-card, [data-media-item], [data-attachment], .attachment-card, .image-container',
+  imageRegion: 'generated-image, .generated-image, single-image.generated-image, [data-media-kind="image"]',
   fileRegion: 'generated-file, generated-file-senna-preview',
   videoRegion: 'video, generated-video, .generated-video, .video-container, [data-video-item]',
 });
@@ -867,7 +869,7 @@ async function discover(root, o, hover) {
   // page-wide button clicks. Hover dispatches DOM events, no OS cursor/focus.
   if (hover) {
     await root.evaluate((r, s) => {
-      const targets = [r, ...r.querySelectorAll(s.region + ', img, video')].filter(e => e.isConnected);
+      const targets = [r, ...r.querySelectorAll(`${s.region}, ${s.imageRegion}, img, video`)].filter(e => e.isConnected);
       for (const node of targets) {
         for (const name of ['pointerover', 'mouseover', 'mouseenter', 'pointerenter']) {
           node.dispatchEvent(new MouseEvent(name, { bubbles: name.endsWith('over'), view: window }));
@@ -876,21 +878,26 @@ async function discover(root, o, hover) {
     }, SELECTORS);
   }
   if (hover) await sleep(180);
-  const selector = { ...SELECTORS, label: SELECTORS.label.source, exportMenuLabel: SELECTORS.exportMenuLabel.source };
+  const handles = await root.$$(SELECTORS.control);
+  const selector = {
+    ...SELECTORS, handles, label: SELECTORS.label.source, exportMenuLabel: SELECTORS.exportMenuLabel.source,
+    imageMoreMenuLabel: SELECTORS.imageMoreMenuLabel.source,
+  };
   const rows = await root.evaluate((r, s) => {
     const re = new RegExp(s.label, 'i');
     const exportRe = new RegExp(s.exportMenuLabel, 'i');
+    const imageMoreRe = new RegExp(s.imageMoreMenuLabel, 'i');
     const visible = e =>
       e.getClientRects().length > 0 &&
       getComputedStyle(e).visibility !== 'hidden' &&
       getComputedStyle(e).display !== 'none' &&
       getComputedStyle(e).opacity !== '0';
-    const all = [...r.querySelectorAll(s.control)];
     const images = [...r.querySelectorAll('img')].filter(i => i.naturalWidth > 0 && i.naturalHeight > 0 && !i.closest(s.fileRegion));
-    const data = [];
-    for (let i = 0; i < all.length; i++) {
-      const e = all[i];
-      if (e.disabled || e.getAttribute('aria-disabled') === 'true') continue;
+    const dimensions = img => ({ width: img.naturalWidth, height: img.naturalHeight });
+    const data = [], directDownloads = [], imageMenus = [];
+    for (let i = 0; i < s.handles.length; i++) {
+      const e = s.handles[i];
+      if (!e.isConnected || !r.contains(e) || e.disabled || e.getAttribute('aria-disabled') === 'true') continue;
       const inFileCard = e.closest(s.fileRegion);
       const txt = (e.textContent || '').trim();
       if (inFileCard) {
@@ -915,23 +922,33 @@ async function discover(root, o, hover) {
       const labels = ['aria-label', 'title', 'mattooltip', 'data-tooltip'].map(n => e.getAttribute(n)?.trim() || '');
       if (txt.length <= 100) labels.push(txt);
       const label = labels.find(x => re.test(x));
-      if (!label && !e.hasAttribute('download')) continue;
+      if (!label && !e.hasAttribute('download')) {
+        const card = e.closest(s.imageRegion);
+        if (!card || !r.contains(card) || inFileCard || !visible(e)) continue;
+        const menuLabel = labels.find(x => imageMoreRe.test(x));
+        const menuIcon = ['menu', 'true'].includes(e.getAttribute('aria-haspopup')) &&
+          e.querySelector('mat-icon[fonticon="more_horiz"], mat-icon[fonticon="more_vert"]');
+        if (menuLabel || menuIcon) imageMenus.push({ index: i, label: menuLabel || 'More options', card, trigger: e });
+        continue;
+      }
       let natural = null;
       if (!inFileCard) {
         for (let p = e.parentElement; p && r.contains(p); p = p.parentElement) {
           const imgs = [...p.querySelectorAll('img')].filter(im => images.includes(im));
-          if (imgs.length === 1) { natural = { width: imgs[0].naturalWidth, height: imgs[0].naturalHeight }; break; }
+          if (imgs.length === 1) { natural = dimensions(imgs[0]); break; }
           if (imgs.length > 1) break;
         }
       }
       const candidate = e.closest(s.region);
       const isVideo = /\b(?:video|mp4|webm|mov)\b|视频|影片|視頻/i.test(label || '') || Boolean(e.closest(s.videoRegion)) || Boolean(candidate && candidate.querySelector('video'));
       const isImage = !isVideo && !inFileCard && (/image|原图|图片|原圖|圖片/i.test(label || '') || !!natural);
-      if (!natural && isImage && images.length === 1) natural = { width: images[0].naturalWidth, height: images[0].naturalHeight };
+      if (!natural && isImage && images.length === 1) natural = dimensions(images[0]);
+      const isVisible = visible(e);
+      if (isVisible) directDownloads.push(e);
       data.push({
         index: i,
         label: label || 'download attribute',
-        visible: visible(e),
+        visible: isVisible,
         kind: isVideo ? 'video' : isImage ? 'image' : 'file',
         action: 'click',
         natural,
@@ -939,11 +956,84 @@ async function discover(root, o, hover) {
         region: candidate?.tagName || null,
       });
     }
-    return { controls: data, images: images.map(i => ({ width: i.naturalWidth, height: i.naturalHeight })) };
+    const menuCards = new Set();
+    for (const { index, label, card, trigger } of imageMenus) {
+      if (menuCards.has(card) || directDownloads.some(e => card.contains(e))) continue;
+      const image = images.find(i => card.contains(i) && i.naturalWidth >= 256 && i.naturalHeight >= 256);
+      if (!image) continue;
+      menuCards.add(card);
+      data.push({
+        index,
+        label,
+        visible: true,
+        kind: 'image',
+        action: 'image-menu-download',
+        menuId: trigger.getAttribute('aria-controls') || null,
+        natural: dimensions(image),
+        suggestedFilename: null,
+        region: card.tagName,
+      });
+    }
+    return { controls: data.sort((a, b) => a.index - b.index), images: images.map(dimensions) };
   }, selector);
-  const handles = await root.$$(SELECTORS.control);
   rows.selected = rows.controls.filter(c => c.visible && c.kind === o.kind);
   return { rows, handles };
+}
+
+async function clickMenuDownload(page, root, handle, entry, deadline) {
+  const url = page.url();
+  const image = entry.action === 'image-menu-download';
+  const menuId = await handle.evaluate((el, { r, imageRegion }) => {
+    if (!el.isConnected || !r.isConnected || !r.contains(el) || el.disabled || el.getAttribute('aria-disabled') === 'true' ||
+        (imageRegion && !r.contains(el.closest(imageRegion)))) {
+      throw Error('Stale download menu control');
+    }
+    const id = el.getAttribute('aria-controls');
+    const existing = id && document.getElementById(id);
+    const open = el.getAttribute('aria-expanded') === 'true' || (existing && existing.getClientRects().length > 0 &&
+      getComputedStyle(existing).visibility !== 'hidden' && getComputedStyle(existing).display !== 'none');
+    if (!open) el.click();
+    return el.getAttribute('aria-controls') || id;
+  }, { r: root, imageRegion: image ? SELECTORS.imageRegion : null });
+  const menuDeadline = Math.min(deadline, Date.now() + 2500);
+  try {
+    while (Date.now() < menuDeadline) {
+      if (page.url() !== url) fail('CONVERSATION_MISMATCH');
+      const clicked = await bounded(page.evaluate(({ id, image, menuDeadline }) => {
+        const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden' &&
+          getComputedStyle(e).display !== 'none' && getComputedStyle(e).opacity !== '0';
+        const linked = id && document.getElementById(id);
+        const menus = linked ? [linked].filter(visible) : [...document.querySelectorAll(
+          '.cdk-overlay-container [role="menu"], gem-menu[role="menu"][data-visible="true"]',
+        )].filter(visible);
+        if (menus.length !== 1) return false;
+        const text = it => (it.textContent || '').trim();
+        const excluded = image ? /drive|docs|copy|share|animate|云端|雲端|复制|複製|分享|动画|動畫/i : /drive|docs|云端|雲端/i;
+        const items = [...menus[0].querySelectorAll('button[role="menuitem"], gem-menu-item[role="menuitem"], [role="menuitem"]')].filter(it => {
+          if (!visible(it) || it.disabled || it.getAttribute('aria-disabled') === 'true') return false;
+          const labels = [it.getAttribute('value'), it.getAttribute('aria-label'), it.getAttribute('leadingicon'),
+            it.querySelector('mat-icon[fonticon]')?.getAttribute('fonticon'), text(it)];
+          return !excluded.test(labels.join(' '));
+        });
+        const label = image
+          ? /^(?:download(?:\s+(?:full[- ]size(?:\s+image)?|original(?:\s+image)?|image))?|下载(?:原图|图片|完整尺寸(?:图片)?)?|下載(?:原圖|圖片)?)$/i
+          : /^(?:download|下载|下載)(?:\b|$)/i;
+        const download = items.find(it => it.getAttribute('value') === 'download') || items.find(it =>
+          it.querySelector('mat-icon[fonticon="download"]') || (!image && it.getAttribute('leadingicon') === 'download') || label.test(text(it)));
+        if (!download || Date.now() >= menuDeadline) return false;
+        download.click();
+        return true;
+      }, { id: menuId || entry.menuId, image, menuDeadline }), Math.max(1, menuDeadline - Date.now())).catch(e => {
+        if (e.code !== 'SNAPSHOT_TIMEOUT') throw e;
+        return false;
+      });
+      if (clicked) return;
+      await sleep(Math.min(50, Math.max(0, menuDeadline - Date.now())));
+    }
+    fail('NO_DOWNLOAD_CONTROL', 'Menu download item not found');
+  } finally {
+    if (page.url() === url) await page.keyboard?.press('Escape').catch(() => {});
+  }
 }
 
 // Track only the selected page and descendants established by CDP lineage.
@@ -1509,42 +1599,8 @@ async function execute(o, deps = {}) {
         const handle = found.handles[entry.index];
         if (!handle) fail('NO_DOWNLOAD_CONTROL');
         const d = await dlWindow.take(async () => {
-          if (entry.action === 'export-menu-download') {
-            const menuId = await handle.evaluate((el, r) => {
-              if (!el.isConnected || !r.isConnected || !r.contains(el) || el.disabled) throw Error('Stale export control');
-              const id = el.getAttribute('aria-controls') || null;
-              const existing = id && document.getElementById(id);
-              const isOpen = existing && existing.getClientRects().length > 0 && getComputedStyle(existing).visibility !== 'hidden' && getComputedStyle(existing).display !== 'none';
-              if (!isOpen) el.click();
-              return id;
-            }, root);
-            const menuDeadline = Date.now() + 2500;
-            let clickedItem = false;
-            while (Date.now() < menuDeadline) {
-              clickedItem = await page.evaluate(id => {
-                const visible = e => e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none';
-                const menu = (id && document.getElementById(id)) || [...document.querySelectorAll('gem-menu[role="menu"][data-visible="true"], .cdk-overlay-container [role="menu"]')].find(visible);
-                if (!menu || !visible(menu)) return false;
-                const items = [...menu.querySelectorAll('gem-menu-item[role="menuitem"], [role="menuitem"]')].filter(visible);
-                const dl = items.find(it => it.getAttribute('value') === 'download') || items.find(it => {
-                  const val = (it.getAttribute('value') || '').toLowerCase();
-                  if (val.includes('drive') || val.includes('docs')) return false;
-                  const txt = (it.textContent || '').trim();
-                  if (/drive|docs|云端|雲端/i.test(txt)) return false;
-                  const icon = it.getAttribute('leadingicon') || it.querySelector('mat-icon[fonticon]')?.getAttribute('fonticon') || '';
-                  return icon === 'download' || /^(?:download|下载|下載)(?:\b|$)/i.test(txt);
-                });
-                if (!dl || dl.getAttribute('aria-disabled') === 'true') return false;
-                dl.click();
-                return true;
-              }, menuId || entry.menuId || null);
-              if (clickedItem) break;
-              await sleep(50);
-            }
-            if (!clickedItem) {
-              await page.keyboard?.press('Escape').catch(() => {});
-              fail('NO_DOWNLOAD_CONTROL', 'Export menu download item not found');
-            }
+          if (entry.action === 'export-menu-download' || entry.action === 'image-menu-download') {
+            await clickMenuDownload(page, root, handle, entry, deadline);
           } else {
             await handle.evaluate((el, r) => {
               if (!el.isConnected || !r.isConnected || !r.contains(el) || el.disabled) throw Error('Stale download control');
@@ -1552,12 +1608,6 @@ async function execute(o, deps = {}) {
             }, root);
           }
         });
-        if (entry.action === 'export-menu-download') {
-          await page.evaluate(id => {
-            const m = id && document.getElementById(id);
-            if (m && m.getAttribute('data-visible') === 'true') document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-          }, entry.menuId || null).catch(() => {});
-        }
         if (page.url() !== result.conversationUrl) fail('CONVERSATION_MISMATCH', 'Page changed during official download');
         validated.push(await validate(d, o.kind, entry.natural, stage));
       }

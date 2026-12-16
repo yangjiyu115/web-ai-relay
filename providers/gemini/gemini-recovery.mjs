@@ -48,7 +48,7 @@ function readGeminiDOM(s) {
   const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none';
   const all = selector => [...document.querySelectorAll(selector)];
   const text = e => [...new Set([e.innerText, e.textContent].map(t => String(t ?? '').trim()).filter(Boolean))];
-  const roots = selector => all(selector).filter(e => !e.parentElement?.closest(selector) && !e.closest('[hidden], [aria-hidden="true"]'));
+  const roots = (selector, excluded) => all(selector).filter(e => !e.parentElement?.closest(selector) && !e.closest(excluded));
   const editors = all(s.editor).filter(visible);
   const editor = editors.find(e => e.closest(s.composer)) || editors[0];
   const drafts = editor ? [...new Set([String(editor.value ?? '').trim(), ...text(editor)].filter(Boolean))] : [];
@@ -95,8 +95,9 @@ function readGeminiDOM(s) {
   else if (captcha || /verify (?:that )?you are human|验证您是真人|验证你是真人|人机验证/i.test(noticeText)) gate = 'CAPTCHA_GATE';
   else if (login) gate = 'LOGIN_REQUIRED';
 
-  const users = roots(s.user);
-  const models = s.baseline ? [] : roots(s.assistant).filter(e => !e.closest(s.user));
+  const hiddenUserContent = '.cdk-visually-hidden, .screen-reader-user-query-label, [hidden]';
+  const users = roots(s.user, hiddenUserContent);
+  const models = s.baseline ? [] : roots(s.assistant, '[hidden], [aria-hidden="true"]').filter(e => !e.closest(s.user));
   const follows = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
   const replyData = model => {
     if (!model) return null;
@@ -110,8 +111,9 @@ function readGeminiDOM(s) {
     };
   };
   const boundReplies = [];
+  // Short queries mark the visible text aria-hidden and use a separate reader label.
   const excludedUserContent = [
-    '.cdk-visually-hidden', '.screen-reader-user-query-label', '[hidden]', '[aria-hidden="true"]',
+    hiddenUserContent,
     'button', '[role="button"]', 'mat-icon', 'svg', 'script', 'style',
     'attachment-card', 'uploaded-file', 'uploaded-file-preview', 'file-preview', '[data-attachment]',
     'user-query-file-preview', '.query-file-preview',
