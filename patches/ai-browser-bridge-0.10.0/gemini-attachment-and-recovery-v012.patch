@@ -1,6 +1,76 @@
 --- a/dist/reply-listener-BUDa3EYt.mjs
 +++ b/dist/reply-listener-BUDa3EYt.mjs
-@@ -1596,10 +1596,10 @@
+@@ -241,10 +241,11 @@
+ 		}
+ 		return true;
+ 	}
+-	async setInputFiles(selector, paths) {
+-		const locator = this.page.locator(selector).last();
++	async setInputFiles(selector, paths, timeout) {
++		const field = this.page.locator(selector);
++		const locator = timeout == null ? field.last() : field;
+ 		if (await locator.count() == 0) return false;
+-		await locator.setInputFiles([...paths]);
++		await locator.setInputFiles([...paths], { timeout });
+ 		return true;
+ 	}
+ 	async pickFiles(clickSelectors, paths) {
+@@ -428,18 +429,24 @@
+ 	}
+ 	// Gemini new asks start in a genuinely blank, hydrated SPA tab. Never
+ 	// overwrite an existing draft or close a user-owned tab.
+-	async openGeminiFreshPage() {
++	async openGeminiFreshPage(draftPresent) {
+ 		const isGemini = page => {try {const u=new URL(page.url());return u.origin==="https://gemini.google.com" && (u.pathname==="/app" || u.pathname.startsWith("/app/"));} catch {return false;}};
+-		const inspect = async page => await page.evaluate(() => {
+-			const visible = e => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0;
+-			const blocked = location.hostname!=="gemini.google.com" || location.pathname.includes("/sorry/") || !!document.querySelector("iframe[src*=recaptcha], iframe[title*=reCAPTCHA]") || /验证您是真人|验证你是真人|unusual traffic|verify you are human/i.test(document.body?.innerText??"") || [...document.querySelectorAll("[role=dialog], [aria-modal=true]")].some(visible) || [...document.querySelectorAll("button,a")].some(e=>visible(e)&&/^(登录|登入|sign in|log in)$/i.test((e.getAttribute("aria-label")||e.innerText||"").trim()));
+-			const editor=document.querySelector("div.ql-editor[contenteditable=true]");
+-			const ready=document.readyState==="complete" && !!editor && visible(editor) && !!document.querySelector("a[aria-label=\"New chat\"], a[aria-label=\"发起新对话\"]");
+-			const draft=!!editor?.innerText?.trim();
+-			const generating=[...document.querySelectorAll("button[aria-label=\"Stop response\"],button[aria-label*=\"停止\"],.send-button.stop button")].some(visible);
+-			const blank=location.pathname==="/app" && document.querySelectorAll("user-query, .query-text, .user-query, model-response, message-content, .model-response-text, .response-content").length===0;
+-			return {blocked,ready,draft,generating,blank};
+-		});
++		const inspect = async page => {
++			const state = await page.evaluate(() => {
++				const visible = e => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0;
++				const blocked = location.hostname!=="gemini.google.com" || location.pathname.includes("/sorry/") || !!document.querySelector("iframe[src*=recaptcha], iframe[title*=reCAPTCHA]") || /验证您是真人|验证你是真人|unusual traffic|verify you are human/i.test(document.body?.innerText??"") || [...document.querySelectorAll("[role=dialog], [aria-modal=true]")].some(visible) || [...document.querySelectorAll("button,a")].some(e=>visible(e)&&/^(登录|登入|sign in|log in)$/i.test((e.getAttribute("aria-label")||e.innerText||"").trim()));
++				const editor=document.querySelector("div.ql-editor[contenteditable=true]");
++				const ready=document.readyState==="complete" && !!editor && visible(editor) && !!document.querySelector("a[aria-label=\"New chat\"], a[aria-label=\"发起新对话\"]");
++				const draft=!!editor?.innerText?.trim();
++				const generating=[...document.querySelectorAll("button[aria-label=\"Stop response\"],button[aria-label*=\"停止\"],.send-button.stop button")].some(visible);
++				const blank=location.pathname==="/app" && document.querySelectorAll("user-query, .query-text, .user-query, model-response, message-content, .model-response-text, .response-content").length===0;
++				return {blocked,ready,draft,generating,blank};
++			});
++			if (draftPresent && state.ready && !state.blocked && !state.draft) {
++				state.draft = await draftPresent(new PlaywrightTab(page));
++			}
++			return state;
++		};
+ 		let page, existingConversation;
+ 		for (const candidate of this.signedInProfile.pages()) {
+ 			if (candidate.isClosed() || !isGemini(candidate)) continue;
+@@ -462,10 +469,14 @@
+ 		try {
+ 			this.lastPage=page;
+ 			if(fresh) await page.goto("https://gemini.google.com/app",{waitUntil:"domcontentloaded"});
+-			else if(!(await inspect(page)).blank) {
+-				const tab=new PlaywrightTab(page);
+-				if(!await tab.clickFirst(["a[aria-label=\"New chat\"][href=\"/app\"]", "a[aria-label=\"发起新对话\"][href=\"/app\"]"])) throw new Error("Gemini New chat control unavailable; no prompt sent.");
+-				lastActivity=Date.now();
++			else {
++				const state = await inspect(page);
++				if (state.blocked || state.draft || state.generating) throw new Error("Gemini composer changed before opening a new chat. No prompt sent.");
++				if (!state.blank) {
++					const tab=new PlaywrightTab(page);
++					if(!await tab.clickFirst(["a[aria-label=\"New chat\"][href=\"/app\"]", "a[aria-label=\"发起新对话\"][href=\"/app\"]"])) throw new Error("Gemini New chat control unavailable; no prompt sent.");
++					lastActivity=Date.now();
++				}
+ 			}
+ 			const deadline=Date.now()+15000;
+ 			let readySince=0;
+@@ -1596,10 +1607,10 @@
  			href: new URL(href, this.address.origin).toString()
  		};
  	}
@@ -13,7 +83,7 @@
  			return;
  		}
  		const fillSelectors = this.composer.fillSelectors;
-@@ -8660,7 +8660,7 @@
+@@ -8660,7 +8671,7 @@
  		// Gemini renders its send control after the editor input event. Wait for the
  		// observed composer-local control, then press Enter exactly once in the
  		// filled editor. Never click and never retry an uncertain submission.
@@ -22,7 +92,7 @@
  			const fillSelectors = ["[aria-label=\"Enter a prompt for Gemini\"]", "[aria-label=\"为 Gemini 输入提示\"]", "div.ql-editor"];
  			const readySelector = "gem-icon-button.send-button.has-input button:not([disabled]):not([aria-disabled=\"true\"])";
  			const checkReady = async () => await page.evaluate((selector) => {
-@@ -8682,6 +8682,7 @@
+@@ -8682,6 +8693,7 @@
  				if (state === "ready") {
  					if (readySince === 0) readySince = Date.now();
  					if (Date.now() - readySince >= 200) {
@@ -30,18 +100,92 @@
  						await page.pressEnter();
  						return;
  					}
-@@ -9940,11 +9941,13 @@
+@@ -9646,7 +9658,7 @@
+ 	return "missing";
+ }
+ // src/chat/choose-site-tools.ts
+-async function chooseSiteTools(id, page, tools) {
++async function chooseSiteTools(id, page, tools, uploadGeminiFiles) {
+ 	if (tools == null) return;
+ 	if (id == "gemini") await gemini.chooseTools(page, tools);
+ 	if (id == "grok") await grok.chooseTools(page, tools);
+@@ -9655,6 +9667,15 @@
+ 	if (id == "duck") await chooseDuckTools(page, tools);
+ 	const filePaths = tools.filePaths;
+ 	if (filePaths == null || filePaths.length == 0) return;
++	if (id === "gemini" && uploadGeminiFiles) {
++		const menuCheck = gemini.tools.menuCheck;
++		await uploadGeminiFiles(filePaths, {
++			selector: gemini.tools.fileSelector,
++			isOpen: () => page.evaluate(menuCheck.isOpen),
++			toggle: () => page.evaluate(menuCheck.clickMenu),
++		});
++		return;
++	}
+ 	if (id == "gemini") await gemini.prepareFileField(page);
+ 	await attachComposerFile(page, filePaths, openNamedSite(id).label);
+ 	if (id == "gemini") await gemini.finishFileField(page);
+@@ -9882,11 +9903,12 @@
+ 	const homeUrl = askServices.provider.homeUrl;
+ 	var page;
+ 	const isGemini = askServices.provider.id === "gemini";
++	const relay = isGemini && relayAttemptId ? await import("../../../providers/gemini/gemini-media.mjs") : undefined;
+ 	const geminiModel = isGemini ? requestedGeminiChoice(target?.model, geminiModelAliases, "Invalid Gemini model. Available models: auto (Auto), hydrogen (4 Hydrogen), neon (4 Neon), carbon (4 Carbon).") : undefined;
+ 	const geminiReasoning = isGemini ? requestedGeminiChoice(target?.reasoning, geminiLevelAliases, "Invalid Gemini reasoning level. Available levels: low, medium, high (低, 中, 高).") : undefined;
+ 	if (geminiModel === "Auto" && geminiReasoning) throw new Error("Gemini Auto has no selectable Thinking level. No prompt sent.");
+ 	const geminiNew = isNewChat && isGemini;
+-	if (geminiNew) page = await askServices.browser.openGeminiFreshPage();
++	if (geminiNew) page = await askServices.browser.openGeminiFreshPage(relay?.geminiDraftPresent);
+ 	else if (isNewChat) page = await askServices.browser.openPage(homeUrl);
+ 	else if (isGemini) page = await askServices.browser.findOrOpenGeminiPage();
+ 	else page = await askServices.browser.findOrOpenPage(homeUrl);
+@@ -9896,7 +9918,12 @@
+ 		if (fromUrl != null) conversationId = fromUrl;
+ 		else conversationId = findConversationId(await askServices.provider.listConversations(page), target.query);
+ 	}
+-	if (!geminiNew) await askServices.provider.openConversation(page, conversationId, startNew);
++	if (!geminiNew) {
++		if (relay && await relay.geminiDraftPresent(page)) {
++			throw new Error(JSON.stringify({ ok: false, code: "RELAY_DRAFT_PRESENT", conversationUrl: page.url() }));
++		}
++		await askServices.provider.openConversation(page, conversationId, startNew);
++	}
+ 	if (await askServices.provider.isSignedIn(page) == false) throw new Error(`${label} is not signed in. Sign in once in the bridge Chrome.`);
+ 	const pageConversationId = pickSiteConversationId(askServices.provider.id, page.url());
+ 	if (pageConversationId != null) conversationId = pageConversationId;
+@@ -9927,8 +9954,14 @@
+ 		await chooseReasoning.call(askServices.provider, page, requestedReasoning);
+ 	}
+ 	if (askServices.provider.id == "arena") await prepareArenaComposer(page, target?.tools);
+-	await chooseSiteTools(askServices.provider.id, page, target?.tools);
+-	if (target?.stop == true) {
++	if (relay) {
++		if (target?.stop === true) await askServices.provider.stopReply(page);
++		const { recordGeminiBaseline } = relay;
++		await recordGeminiBaseline(page, relayAttemptId);
++	}
++	await chooseSiteTools(askServices.provider.id, page, target?.tools,
++		relay && ((files, menu) => relay.uploadGeminiAttachments(page, relayAttemptId, files, menu)));
++	if (!relay && target?.stop == true) {
+ 		const stopReply = askServices.provider.stopReply;
+ 		if (stopReply == null) throw new Error(`${label} ask does not take --stop.`);
+ 		await stopReply.call(askServices.provider, page);
+@@ -9940,11 +9973,15 @@
  		(!geminiModel || mode.split(" ")[0] === geminiModel) &&
  		(!geminiReasoning || mode.endsWith(" " + geminiReasoning)),
  		"Could not confirm Gemini model and Thinking level before sending. No prompt sent.") : undefined;
-+	let beforeSubmit;
- 	if (isGemini && relayAttemptId) {
+-	if (isGemini && relayAttemptId) {
 -		const { recordGeminiBaseline } = await import("../../../providers/gemini/gemini-media.mjs");
-+		const { recordGeminiBaseline, claimGeminiSubmission } = await import("../../../providers/gemini/gemini-media.mjs");
- 		await recordGeminiBaseline(page, relayAttemptId);
+-		await recordGeminiBaseline(page, relayAttemptId);
 -	}
 -	await askServices.provider.sendPrompt(page, askRequest.prompt);
-+		beforeSubmit = () => claimGeminiSubmission(page, relayAttemptId);
++	let beforeSubmit;
++	if (relay) {
++		await relay.verifyGeminiPreSend(page, relayAttemptId);
++		beforeSubmit = async () => {
++			await relay.verifyGeminiPreSend(page, relayAttemptId, { filled: true });
++			await relay.claimGeminiSubmission(page, relayAttemptId);
++		};
 +	}
 +	await askServices.provider.sendPrompt(page, askRequest.prompt, beforeSubmit);
  	var timeoutMs = 3e5;

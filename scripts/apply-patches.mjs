@@ -54,7 +54,10 @@ const ACTIVE_PATCHES = [
   {
     name: 'gemini-attachment-and-recovery-v012.patch',
     target: 'dist/reply-listener-BUDa3EYt.mjs',
-    markers: ['beforeSubmit = () => claimGeminiSubmission(page, relayAttemptId)'],
+    markers: [
+      'await relay.claimGeminiSubmission(page, relayAttemptId)',
+      'relay.uploadGeminiAttachments(page, relayAttemptId, files, menu)',
+    ],
   },
 ];
 

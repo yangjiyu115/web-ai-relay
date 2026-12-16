@@ -51,8 +51,25 @@ function readGeminiDOM(s) {
   const roots = selector => all(selector).filter(e => !e.parentElement?.closest(selector) && !e.closest('[hidden], [aria-hidden="true"]'));
   const editor = all(s.editor).find(visible);
   const drafts = editor ? [...new Set([String(editor.value ?? '').trim(), ...text(editor)].filter(Boolean))] : [];
-  const inComposer = e => !!e.closest(s.composer) && !e.closest(s.assistant) && !e.closest(s.user);
+  let composer = editor?.closest(s.composer);
+  while (composer?.parentElement?.closest(s.composer)) composer = composer.parentElement.closest(s.composer);
+  const inComposer = e => !!(composer ? composer.contains(e) : e.closest(s.composer)) &&
+    !e.closest(s.assistant) && !e.closest(s.user);
   const previews = all(s.draftAttachment).filter(e => inComposer(e) && visible(e));
+  // A preview component, its thumbnail, and its remove control describe one
+  // attachment. Batch containers and native file inputs do not count as items.
+  const items = previews.filter(e => e.matches(s.attachmentItem) &&
+    !previews.some(parent => parent !== e && parent.matches(s.attachmentItem) && parent.contains(e)));
+  for (const image of all('file-preview-container img, [data-test-id*="attachment-preview"] img, [data-test-id*="file-preview"] img')) {
+    if (inComposer(image) && visible(image) && !items.some(item => item.contains(image))) items.push(image);
+  }
+  const attachmentKeys = items.map(item => {
+    const markers = [item, ...item.querySelectorAll('img, [title], [aria-label], [data-file-id], [data-attachment-id]')];
+    return JSON.stringify([item.tagName, item.textContent?.trim(), markers.map(e => [
+      e.getAttribute('data-file-id'), e.getAttribute('data-attachment-id'), e.getAttribute('title'),
+      e.getAttribute('aria-label'), e.getAttribute('src'), e.getAttribute('alt'),
+    ])]);
+  });
   const fileInputs = all('input[type="file"]').filter(e => inComposer(e) && e.files?.length);
   const hasDraftAttachment = previews.length > 0 || fileInputs.length > 0;
   const pendingUpload = all(s.uploadProgress).some(e => inComposer(e) && visible(e));
@@ -153,7 +170,7 @@ function readGeminiDOM(s) {
     return s.replyFor.index === -1 ? models.at(-1) || null : boundReplies[s.replyFor.index] || null;
   }
   const draftProof = JSON.stringify([historyKey, drafts, links, hasDraftAttachment, pendingUpload,
-    previews.map(e => [e.tagName, e.getAttribute('aria-label'), e.textContent]), fileInputs.map(e => e.files.length)]);
+    attachmentKeys, fileInputs.map(e => e.files.length)]);
   if (s.submitProof !== undefined) {
     if (!editor || gate || generating || pendingUpload || s.submitProof !== draftProof) return false;
     const buttons = all(s.sendButton).filter(e => inComposer(e) && visible(e));
@@ -167,7 +184,7 @@ function readGeminiDOM(s) {
   const historyDisabled = all(s.historyDisabled).some(visible) || /(?:activity is turned off|history is off|对话记录已关闭|聊天记录已关闭)/i.test(notice);
   return {
     url, gate, generating, editorReady: !!editor && document.readyState !== 'loading', drafts, hasDraftAttachment,
-    pendingUpload, turns, modelTurns: models.length, orphanReply: users.length ? null : replyData(models.at(-1)),
+    pendingUpload, attachmentKeys, turns, modelTurns: models.length, orphanReply: users.length ? null : replyData(models.at(-1)),
     links, historyDisabled, emptyHistory: all(s.emptyHistory).some(visible), historyKey, draftProof,
   };
 }
@@ -252,8 +269,16 @@ function absenceProof(a, s, { draft = false } = {}) {
   return JSON.stringify(['followup', a.preConversationId || a.preUrl, a.prevLastUserText]);
 }
 
+const attachmentHash = keys => hash(JSON.stringify(keys));
+
+function attachmentsMatch(a, s) {
+  if (s.pendingUpload) return false;
+  if (!a.expectedAttachments) return !s.hasDraftAttachment;
+  return s.attachmentKeys?.length === a.expectedAttachments && attachmentHash(s.attachmentKeys) === a.attachmentBatchHash;
+}
+
 function draftMatches(a, s) {
-  return !!a && !s.pendingUpload && matchesPrompt(a.prompt, s.drafts) && !!absenceProof(a, s, { draft: true });
+  return !!a && attachmentsMatch(a, s) && matchesPrompt(a.prompt, s.drafts) && !!absenceProof(a, s, { draft: true });
 }
 
 function progress(a, s, reply, hasMedia, reloaded) {
@@ -558,7 +583,7 @@ async function checkPage(page, o, result, {
 }
 
 export {
-  APP, MAX_RELOADS, STAGNANT_FOR_RELOAD, NO_MEDIA, absenceProof, anchorIndex, bareApp, baselineFields, boundIndex,
+  APP, MAX_RELOADS, STAGNANT_FOR_RELOAD, NO_MEDIA, absenceProof, anchorIndex, attachmentHash, attachmentsMatch, bareApp, baselineFields, boundIndex,
   checkPage, conversationId, draftMatches, freshId, matchesPrompt, needsLegacyAnchor, newSidebarIds, progress, promptHash, readGeminiDOM, sidebar,
   sidebarReady, submissionUnverified, urlGate,
 };

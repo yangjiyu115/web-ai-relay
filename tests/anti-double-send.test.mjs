@@ -366,27 +366,32 @@ test('legacy doubled text is accepted only for a unique earlier anchor in the sa
 });
 
 test('real composer submission validates the attachment snapshot and clicks the existing send control once', () => {
-  const composer = {};
+  const composer = { contains: () => true };
   let clicks = 0;
   const element = {
     getClientRects: () => [{}], getAttribute: () => null, closest: selector => selector === 'composer' ? composer : null,
   };
   const editor = { ...element, innerText: prompt, textContent: prompt };
-  const attachment = { ...element, tagName: 'UPLOADED-FILE', textContent: 'fixture-image.png' };
+  const attachment = {
+    ...element, tagName: 'UPLOADED-FILE', textContent: 'fixture-image.png',
+    matches: () => true, contains: node => node === thumbnail, querySelectorAll: () => [],
+  };
+  const thumbnail = { ...attachment, tagName: 'IMG', contains: node => node === thumbnail };
   const button = { ...element, getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }), click: () => { clicks++; } };
   button.contains = e => e === button;
-  const selectors = { editor: 'editor', composer: 'composer', draftAttachment: 'attachment', sendButton: 'send' };
+  const selectors = { editor: 'editor', composer: 'composer', draftAttachment: 'attachment', attachmentItem: 'attachment', sendButton: 'send' };
   const observe = extra => vm.runInNewContext(`(${readGeminiDOM.toString()})(selectors)`, {
     selectors: { ...selectors, ...extra },
     document: {
       readyState: 'complete', body: { innerText: '' }, elementFromPoint: () => button,
-      querySelectorAll: selector => ({ editor: [editor], attachment: [attachment], send: [button] })[selector] || [],
+      querySelectorAll: selector => ({ editor: [editor], attachment: [attachment, thumbnail], send: [button] })[selector] || [],
     },
     getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
     location: new URL(priorUrl),
   });
   const first = observe();
   assert.equal(first.hasDraftAttachment, true);
+  assert.equal(first.attachmentKeys.length, 1);
   attachment.textContent = 'another-fixture.png';
   assert.equal(observe({ submitProof: first.draftProof }), false);
   assert.equal(clicks, 0);
@@ -490,14 +495,14 @@ test('a previously visible same prompt, reply and image cannot leak into the mat
   assert.deepEqual(result.hasMedia, media());
 });
 
-test('the matching draft and upload skip a reload and the composer path spends the same one-send budget', async t => {
+test('the matching draft skips a reload and the composer path spends the same one-send budget', async t => {
   const r = await runtime(t);
   const { ask, id } = await r.init();
-  const m = mockPage(priorUrl, () => ({ turns: [prior()], drafts: [prompt], hasDraftAttachment: true }));
+  const m = mockPage(priorUrl, () => ({ turns: [prior()], drafts: [prompt] }));
   const result = await r.check(m, '--reload');
   assert.equal(result.state, 'PROMPT_MISSING');
   assert.equal(result.reason, 'UNSENT_DRAFT_IN_COMPOSER');
-  assert.equal(result.hasDraftAttachment, true);
+  assert.equal(result.hasDraftAttachment, false);
   assert.equal(result.recommendedAction, 'submit_existing_draft');
   assert.equal(result.safeToResend, false);
   await assert.rejects(guardGeminiAsk(ask, m.deps), refused('RESEND_NOT_VERIFIED'));
@@ -581,11 +586,13 @@ test('explicit refresh respects a media fetch lock and a busy hold', async t => 
   assert.equal(m.reads, 0);
 });
 
-test('baseline read failure leaves the first send available but never authorizes a blind resend', async t => {
+test('baseline read failure stops before composer work and never authorizes a blind resend', async t => {
   const r = await runtime(t);
   const ask = r.request();
   const id = await guardGeminiAsk(ask);
-  await recordGeminiBaseline({ url: () => priorUrl, evaluate: async () => { throw new Error('Mock CDP interruption'); } }, id);
+  await assert.rejects(recordGeminiBaseline({ url: () => priorUrl, evaluate: async () => {
+    throw new Error('Mock CDP interruption');
+  } }, id), refused('PRE_SEND_UNVERIFIED'));
   const one = await r.stored(id);
   assert.equal(one.baselineCaptured, false);
   assert.equal((await fs.stat(r.stateFile)).mode & 0o777, 0o600);
