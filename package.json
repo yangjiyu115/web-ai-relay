@@ -1,6 +1,6 @@
 {
   "name": "web-ai-relay",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Cross-platform-ready Web AI relay toolkit and templated Agent Skill suite built on top of YosefHayim/ai-browser-bridge (v1: macOS + Web Gemini).",
   "type": "module",
   "license": "MIT",

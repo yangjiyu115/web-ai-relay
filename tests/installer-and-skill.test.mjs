@@ -9,11 +9,18 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { renderSkillTemplate, parseSkillTargets, runInstall, SKILL_TARGET_PATHS } from '../scripts/install.mjs';
 import { applyPatches } from '../scripts/apply-patches.mjs';
+import { stageUpstream } from './upstream-fixture.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '..');
 const INSTALL_SCRIPT = path.join(REPO_ROOT, 'scripts', 'install.mjs');
 const TEMPLATE_FILE = path.join(REPO_ROOT, 'skills', 'gemini-web-relay', 'SKILL.md.tmpl');
+const PATCH_DIR = path.join(REPO_ROOT, 'patches', 'ai-browser-bridge-0.10.0');
+const oldPatches = [
+  'gemini-zh-selectors.patch', 'gemini-phase0-silent-list.patch', 'main-gemini-model-out.patch',
+  'gemini-attempt-hooks.patch', 'main-relay-guard-exit.patch',
+];
+const releasePatch = 'gemini-attachment-and-recovery-v012.patch';
 
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'web-ai-relay-install-test-'));
 
@@ -139,7 +146,6 @@ try {
     env: { PATH: '/usr/bin:/bin', HOME: userHome },
   });
   assert.equal(launcherRes.status, 0, launcherRes.stderr);
-  assert.match(launcherRes.stdout, /web-ai-relay v0\.1\.1/);
   const installedMedia = await import(path.join(relayHome, 'providers', 'gemini', 'gemini-media.mjs'));
   assert.equal(typeof installedMedia.guardGeminiAsk, 'function');
 
@@ -152,7 +158,46 @@ try {
   await fs.writeFile(path.join(wrongVerTarget, 'package.json'), JSON.stringify({ name: 'ai-browser-bridge', version: '0.99.0' }));
   await assert.rejects(() => applyPatches({ targetDir: wrongVerTarget, dryRun: true }), /Expected ai-browser-bridge@0\.10\.0/);
 
-  console.log('PASS installer-and-skill.test.mjs (dry-run, temp-dir install, 5 skill targets, zero {{...}} tokens, Chrome profile preservation, patch guards).');
+  // 6. Exercise the actual upstream files once from each supported baseline.
+  const clean = await stageUpstream(path.join(temp, 'clean-install'));
+  const upgrade = await stageUpstream(path.join(temp, 'upgrade-install'));
+  for (const name of oldPatches) {
+    const applied = spawnSync('/usr/bin/patch', ['-p1', '--batch', '--forward', '-i', path.join(PATCH_DIR, name)],
+      { cwd: upgrade.target, encoding: 'utf8' });
+    assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+  }
+  let installedBundle;
+  for (const { fixture, previous } of [{ fixture: clean, previous: 'applied' }, { fixture: upgrade, previous: 'already_applied' }]) {
+    const before = await fs.readFile(fixture.listener, 'utf8');
+    assert.doesNotMatch(before, /relay\.sendGeminiAttachmentPrompt/);
+    const first = await applyPatches({ targetDir: fixture.target });
+    assert.deepEqual(first.results.map(r => [r.patch, r.status]), [
+      ...oldPatches.map(name => [name, previous]), [releasePatch, 'applied'],
+    ]);
+    const after = await fs.readFile(fixture.listener, 'utf8');
+    assert.match(after, /await relay\.sendGeminiAttachmentPrompt/);
+    const second = await applyPatches({ targetDir: fixture.target });
+    assert.equal(second.results.filter(r => r.status === 'already_applied').length, 6);
+    assert.equal(await fs.readFile(fixture.listener, 'utf8'), after);
+    const validJavaScript = spawnSync(process.execPath, ['--check', fixture.listener], { encoding: 'utf8' });
+    assert.equal(validJavaScript.status, 0, validJavaScript.stderr);
+    if (installedBundle === undefined) installedBundle = after;
+    else assert.equal(after, installedBundle);
+  }
+  console.log('PASS patch paths 2/2 (clean 0.10.0: 6 applied; v0.1.1: 5 kept, 1 applied; second pass: 6/6 already applied on each).');
+
+  // 7. Release identifiers and failure instructions agree in the installed artifacts.
+  const manifest = JSON.parse(await fs.readFile(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  assert.equal(manifest.version, '0.1.2');
+  assert.match(launcherRes.stdout, /web-ai-relay v0\.1\.2/);
+  assert.match(canonicalText, /web-ai-relay v0\.1\.2/);
+  assert.match(canonicalText, /正在发往网页 Gemini/);
+  assert.doesNotMatch(canonicalText, /已发往网页 Gemini/);
+  for (const code of ['RELAY_PRE_SEND_UNVERIFIED', 'RELAY_UPLOAD_INCOMPLETE', 'RELAY_DRAFT_PRESENT', 'RELAY_SUBMISSION_UNVERIFIED']) {
+    assert.ok(canonicalText.includes(code), `Missing Skill handling for ${code}`);
+  }
+  assert.ok(Buffer.byteLength(templateRaw) >= 11500 && Buffer.byteLength(templateRaw) <= 12500);
+  console.log('PASS installer-and-skill.test.mjs (dry-run, temp-dir install, 5 skill targets, profile preservation, patch guards, and release instructions).');
 } finally {
   await fs.rm(temp, { recursive: true, force: true });
 }

@@ -112,12 +112,12 @@ printf '%s\\n' "$@"
   // 1. Help & Version
   const helpRes = await runWrapper(['--help']);
   assert.equal(helpRes.rc, 0);
-  assert.match(helpRes.stdout, /web-ai-relay v0\.1\.1/);
+  assert.match(helpRes.stdout, /web-ai-relay v0\.1\.2/);
   assert.equal(helpRes.trace, '');
 
   const verRes = await runWrapper(['--version']);
   assert.equal(verRes.rc, 0);
-  assert.match(verRes.stdout, /web-ai-relay 0\.1\.1 \(ai-browser-bridge 0\.10\.0\)/);
+  assert.match(verRes.stdout, /web-ai-relay 0\.1\.2 \(ai-browser-bridge 0\.10\.0\)/);
 
   // 2. Blocked flags rejected BEFORE lsof/ps/node
   const blockedFlagCases = [
