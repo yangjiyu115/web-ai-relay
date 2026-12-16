@@ -1,7 +1,7 @@
 # web-ai-relay
 
 > **让本地 AI 助手（Orca / Claude Code / Codex / Antigravity / CodeBuddy 等）通过标准化 Skill，安全调用本机已登录的网页版 AI（v1：macOS + 网页 Gemini）**  
-> *A Web AI relay toolkit and Agent Skill suite built on top of [YosefHayim/ai-browser-bridge](https://github.com/YosefHayim/ai-browser-bridge) (MIT). v0.1.3 routes images, videos, and documents to their Gemini upload slots and verifies each preview before a single send click.*
+> *A Web AI relay toolkit and Agent Skill suite built on top of [YosefHayim/ai-browser-bridge](https://github.com/YosefHayim/ai-browser-bridge) (MIT). v0.1.4 supports Gemini's new image download menu and correctly matches short prompts to their replies.*
 
 `web-ai-relay` 将你本机已手动登录的独立隔离 Chrome 网页 AI 会话，封装为安全受控的本地 CLI 与标准化 Agent Skill，供 **Orca / Claude Code / Codex / Antigravity / CodeBuddy** 等本地 Agent 按用户明确指令转问，并忠实传回网页回复与官方生成附件（图片 / Word 文档 / 视频）。
 
@@ -108,7 +108,7 @@ node scripts/install.mjs --skills agents,claude,antigravity,codex
 ```
 
 更多详细步骤、环境变量与排障方法请查看 [docs/MACOS-QUICKSTART.md](docs/MACOS-QUICKSTART.md)。
-升级到 v0.1.3 时，安装后需要重启桥接 `hold` 进程，以加载新版 Gemini 上传和恢复逻辑。
+升级到 v0.1.4 后，重启桥接 `hold` 进程以加载新版 Gemini 恢复逻辑。新版图片卡片可通过 `More options → Download` 获取原图。
 
 ---
 

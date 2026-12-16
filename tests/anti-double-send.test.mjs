@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
 import vm from 'node:vm';
-import { execute, geminiDraftPresent, guardGeminiAsk, options, recordGeminiBaseline, uploadGeminiAttachments } from '../providers/gemini/gemini-media.mjs';
+import { execute, geminiDraftPresent, guardGeminiAsk, options, recordGeminiBaseline, sendGeminiAttachmentPrompt, uploadGeminiAttachments } from '../providers/gemini/gemini-media.mjs';
 import { APP, MAX_RELOADS, anchorIndex, boundIndex, matchesPrompt, promptHash, readGeminiDOM } from '../providers/gemini/gemini-recovery.mjs';
 
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'web-ai-relay-recovery-'));
@@ -410,6 +410,68 @@ test('fallback separates author text from controls and keeps a literal introduct
     element('div', ['.query-file-preview'], ['fixture document.pdf']));
   const snapshot = readHistory([fallback]);
   assert.deepEqual([...snapshot.turns[0].texts], ['你说原作者是谁']);
+});
+
+const shortPrompt = '短问句';
+const shortReply = '已生成示例图片';
+const shortQuery = () => query(readerLabel(`You said ${shortPrompt}`),
+  element('p', ['.query-text-line', '[aria-hidden="true"]'], [
+    element('span', [], [shortPrompt]),
+    element('mat-icon', ['[aria-hidden="true"]'], ['edit']),
+    element('svg', [], ['SVG label']),
+    element('button', [], ['Edit']),
+    element('span', ['[hidden]'], ['Hidden text']),
+    element('user-query-file-preview', [], ['fixture.png']),
+  ]));
+const earlierUser = () => userTurn(query(line(priorText)));
+const shortImageReply = () => assistantTurn(`Gemini said\n${shortReply}`,
+  element('single-image', ['.generated-image'], [element('img', [], [], { naturalWidth: 640, naturalHeight: 800 })]));
+
+test('short Gemini query lines remain the sole prompt text even inside an aria-hidden user root', () => {
+  const user = element('user-query', ['[aria-hidden="true"]'], [shortQuery()]);
+  const hidden = element('user-query', ['[hidden]'], [query(line('Hidden turn'))]);
+  const snapshot = readHistory([earlierUser(), hidden, user, shortImageReply()]);
+  assert.equal(snapshot.turns.length, 2);
+  assert.deepEqual([...snapshot.turns[1].texts], [shortPrompt]);
+  assert.equal(boundIndex({ baselineCaptured: true, preUrl: priorUrl, prevLastUserText: priorText, prompt: shortPrompt }, snapshot), 1);
+  assert.equal(snapshot.turns[1].reply.hasMedia.image, true);
+});
+
+test('a short image prompt acknowledges one send immediately and media check binds its reply', async t => {
+  const r = await runtime(t);
+  const file = path.join(r.home, 'fixture.png');
+  const ask = r.request(false, shortPrompt);
+  const id = await guardGeminiAsk({ ...ask, target: { tools: { filePaths: [file] } } });
+  await fs.writeFile(file, 'fixture only');
+  const earlier = [earlierUser(), assistantTurn('Previous reply')];
+  const sent = [userTurn(shortQuery()), shortImageReply()];
+  const attachmentKeys = [], drafts = [];
+  const m = mockPage(priorUrl, () => ({
+    ...readHistory(m.submitted ? [...earlier, ...sent] : earlier),
+    editorReady: true,
+    sendReady: true,
+    drafts,
+    attachmentKeys,
+    hasDraftAttachment: attachmentKeys.length > 0,
+  }));
+  const input = 'input[type="file"]';
+  m.page.count = async selector => Number(selector === input);
+  m.page.setInputFiles = async () => { attachmentKeys.push('fixture preview'); return true; };
+  m.page.fill = async (_selectors, value) => { drafts.push(value); return true; };
+  await recordGeminiBaseline(m.page, id);
+  await uploadGeminiAttachments(m.page, id, [file], { selector: input }, m.deps);
+
+  // Leave the composer populated and idle so only the posted turn can acknowledge the send.
+  await sendGeminiAttachmentPrompt(m.page, id, shortPrompt, m.deps);
+  assert.equal(m.submitted, 1);
+  assert.deepEqual(m.sleeps, []);
+  const checked = await r.check(m, '--expected-prompt', shortPrompt);
+  assert.equal(checked.state, 'REPLIED');
+  assert.equal(checked.promptFound, true);
+  assert.equal(checked.lastUserText, shortPrompt);
+  assert.equal(checked.lastReplyText, shortReply);
+  assert.equal(checked.hasMedia.image, true);
+  assert.equal(checked.safeToResend, false);
 });
 
 const previewImage = src => element('img', ['.preview-image'], [], {
