@@ -117,6 +117,54 @@ async function runtime(t) {
 
 const refused = code => e => JSON.parse(e.message).code === `RELAY_${code}`;
 
+test('a keyless duplicated anchor cannot turn an already posted identical prompt into absence', async t => {
+  const r = await runtime(t);
+  const old = turn(`${prompt}\n\n${prompt}`);
+  const { ask } = await r.init({ baseline: mockPage(priorUrl, () => ({ turns: [old] })) });
+  const posted = mockPage(priorUrl, () => ({ turns: [old, turn(old.texts[0], 'Already answered')] }));
+  const result = await r.check(posted, '--reload');
+  assert.equal(result.reason, 'MISSING_ANCHOR');
+  assert.equal(result.safeToResend, false);
+  await assert.rejects(guardGeminiAsk(ask, posted.deps), refused('RESEND_NOT_VERIFIED'));
+});
+
+test('a legacy record with an old drop proof never authorizes another gesture', async t => {
+  const r = await runtime(t);
+  const { ask } = await r.init();
+  const missing = mockPage(priorUrl, () => ({ turns: [prior()] }));
+  assert.equal((await r.check(missing, '--reload')).safeToResend, true);
+  const legacy = await r.state();
+  delete legacy.attempts[0].submissionMayHaveOccurred;
+  await fs.writeFile(r.stateFile, JSON.stringify(legacy));
+  await assert.rejects(guardGeminiAsk(ask, missing.deps), refused('SUBMISSION_UNVERIFIED'));
+  const result = await r.check(missing, '--reload');
+  assert.equal(result.reason, 'SUBMISSION_UNVERIFIED');
+  assert.equal(result.safeToResend, false);
+});
+
+test('a durable ask claim blocks both retry paths even when the editor still shows its draft', async t => {
+  const r = await runtime(t);
+  const { ask, id } = await r.init();
+  const { claimGeminiSubmission } = await import('../providers/gemini/gemini-media.mjs');
+  const late = mockPage(priorUrl, () => ({ turns: [prior()], drafts: [prompt] }));
+  const claims = await Promise.allSettled([
+    claimGeminiSubmission(late.page, id), claimGeminiSubmission(late.page, id),
+  ]);
+  assert.equal(claims.filter(r => r.status === 'fulfilled').length, 1);
+  assert.ok(refused('SUBMISSION_UNVERIFIED')(claims.find(r => r.status === 'rejected').reason));
+  assert.equal((await r.stored(id)).submissionMayHaveOccurred, true);
+  const check = await r.check(late, '--reload');
+  assert.equal(check.reason, 'SUBMISSION_UNVERIFIED');
+  assert.equal(check.safeToResend, false);
+  assert.equal(check.recommendedAction, null);
+  assert.equal(late.reloaded, 0);
+  assert.equal((await execute(options(['submit-draft']), late.deps)).code, 'SUBMISSION_UNVERIFIED');
+  await assert.rejects(guardGeminiAsk(ask, late.deps), refused('SUBMISSION_UNVERIFIED'));
+  assert.equal(late.submitted, 0);
+  const reply = mockPage(priorUrl, () => ({ turns: [prior(), turn(prompt, 'Arrived later')] }));
+  assert.equal((await r.check(reply)).lastReplyText, 'Arrived later');
+});
+
 test('new chat waits past old sidebar items and inspects every new ID until the prompt matches', async t => {
   const r = await runtime(t);
   const { id } = await r.init({ isNew: true });

@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import {
   absenceProof, baselineFields, boundIndex, checkPage, conversationId, draftMatches, freshId, matchesPrompt,
-  promptHash, readGeminiDOM, urlGate,
+  promptHash, readGeminiDOM, submissionUnverified, urlGate,
 } from './gemini-recovery.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -373,7 +373,7 @@ async function updateAttempt(o, attempt, patch, activate = false) {
     const confirmed = current.serverConfirmed || patch.serverConfirmed === true;
     const observed = current.observedConversationId || patch.observedConversationId || null;
     Object.assign(current, patch, { serverConfirmed: confirmed, observedConversationId: observed });
-    if (confirmed || observed) current.dropVerified = null;
+    if (confirmed || observed || submissionUnverified(current)) current.dropVerified = null;
     if (activate) data.active[o.cdp] = current.attemptId;
     return current;
   });
@@ -404,25 +404,60 @@ async function requireIdle(hold, sock) {
   if ((await hold(sock))?.active > 0) fail('HOLD_BUSY', 'Hold has active clients');
 }
 
-function canReserve(a) {
+function canDispatch(a) {
   if (!a) fail('ATTEMPT_CHANGED');
   if (a.serverConfirmed) fail('ALREADY_SERVER_CONFIRMED');
-  if (a.resendCount >= 1) fail('RESEND_LIMIT_REACHED');
-  if (a.isNew && a.observedConversationId) fail('OBSERVED_CONVERSATION_EXISTS');
 }
 
-async function reserveResend(o, attempt, proof, forDraft = false) {
+function canReserve(a) {
+  canDispatch(a);
+  if (a.resendCount >= 1) fail('RESEND_LIMIT_REACHED');
+  if (a.isNew && a.observedConversationId) fail('OBSERVED_CONVERSATION_EXISTS');
+  if (submissionUnverified(a)) fail('SUBMISSION_UNVERIFIED');
+}
+
+function spendResend(a, proof) {
+  Object.assign(a, {
+    resendCount: 1, resendAt: Date.now(), resendProof: proof, dropVerified: null,
+    reloadedAfterSend: false, lastProgressHash: null, stagnantChecks: 0,
+  });
+}
+
+async function reserveResend(o, attempt, proof) {
   return editAttempts(o, data => {
     const a = data.attempts.find(r => r.attemptId === attempt.attemptId && attemptFor(o, r));
     canReserve(a);
-    if (!proof || (!forDraft && a.dropVerified !== proof)) fail('RESEND_NOT_VERIFIED');
-    Object.assign(a, {
-      resendCount: 1, resendAt: Date.now(), resendProof: proof, dropVerified: null,
-      reloadedAfterSend: false, lastProgressHash: null, stagnantChecks: 0,
-    });
+    if (!proof || a.dropVerified !== proof) fail('RESEND_NOT_VERIFIED');
+    spendResend(a, proof);
     data.active[o.cdp] = a.attemptId;
     return a;
   });
+}
+
+async function claimSubmission(o, attemptId, draftProof) {
+  await editAttempts(o, data => {
+    const a = data.attempts.find(r => r.attemptId === attemptId && attemptFor(o, r));
+    if (draftProof !== undefined) {
+      canReserve(a);
+      if (!draftProof) fail('RESEND_NOT_VERIFIED');
+      spendResend(a, draftProof);
+    } else {
+      canDispatch(a);
+      if (a.isNew && a.observedConversationId) fail('OBSERVED_CONVERSATION_EXISTS');
+      if (submissionUnverified(a)) fail('SUBMISSION_UNVERIFIED');
+    }
+    // Reserve before crossing the browser boundary. A crash or lost reply
+    // cannot establish that the gesture was skipped.
+    a.submissionMayHaveOccurred = true;
+    a.dropVerified = null;
+    data.active[o.cdp] = attemptId;
+  });
+}
+
+async function claimGeminiSubmission(page, attemptId) {
+  try {
+    await claimSubmission(options(['check']), attemptId);
+  } catch (e) { throw guardError(e, page.url()); }
 }
 
 async function observeConversation(o, a, s) {
@@ -457,6 +492,7 @@ async function guardGeminiAsk(request, deps = {}) {
         attemptId: randomUUID(), cdp: o.cdp, promptHash: hash, prompt, intent, ts: Date.now(), isNew: limits.startNew,
         preUrl: null, preConversationId: null, prevLastUserText: null, sidebarBaseline: [],
         baselineCaptured: false, observedConversationId: null, serverConfirmed: false, resendCount: 0,
+        submissionMayHaveOccurred: false,
         lastProgressHash: null, stagnantChecks: 0, reloadCount: 0, reloadedAfterSend: false, dropVerified: null,
       };
       data.attempts.push(a);
@@ -542,7 +578,7 @@ async function submitDraft(page, o, result, attempt, deps) {
   const proof = absenceProof(attempt, final, { draft: true });
   if (!draftMatches(attempt, final) || proof !== absenceProof(attempt, initial, { draft: true }) || final.draftProof !== initial.draftProof) fail('DRAFT_NOT_VERIFIED');
   await requireIdle(deps.hold || holdStatus, o.hold);
-  await reserveResend(o, attempt, proof, true);
+  await claimSubmission(o, attempt.attemptId, proof);
   const submitted = await snapshot(page, { submitProof: final.draftProof });
   if (submitted !== true) fail(submitted?.gate || 'DRAFT_CHANGED_OR_SEND_UNAVAILABLE');
   Object.assign(result, { ok: true, code: 'DRAFT_SUBMITTED', state: 'STILL_GENERATING', attemptId: attempt.attemptId, resendCount: 1, safeToResend: false });
@@ -1335,7 +1371,7 @@ async function main(argv) {
   return result.ok ? 0 : 3;
 }
 
-export { options, execute, DownloadWindow, trackPageFrames, validate, holdStatus, cleanupStage, SELECTORS, getConfig, loadChromium, main, guardGeminiAsk, recordGeminiBaseline };
+export { options, execute, DownloadWindow, trackPageFrames, validate, holdStatus, cleanupStage, SELECTORS, getConfig, loadChromium, main, guardGeminiAsk, recordGeminiBaseline, claimGeminiSubmission };
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

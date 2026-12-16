@@ -51,6 +51,11 @@ const ACTIVE_PATCHES = [
     target: 'dist/main.mjs',
     markers: ['message.startsWith(\'{"ok":false,"code":"RELAY_\') ? 4 : 1'],
   },
+  {
+    name: 'gemini-attachment-and-recovery-v012.patch',
+    target: 'dist/reply-listener-BUDa3EYt.mjs',
+    markers: ['beforeSubmit = () => claimGeminiSubmission(page, relayAttemptId)'],
+  },
 ];
 
 async function fileExists(p) {
