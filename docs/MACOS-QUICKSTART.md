@@ -1,6 +1,6 @@
 # macOS 快速上手与排障指南
 
-本指南帮助你在 macOS 上安装和使用 `web-ai-relay` v0.1.2（Web Gemini）。
+本指南帮助你在 macOS 上安装和使用 `web-ai-relay` v0.1.3（Web Gemini）。
 
 ---
 
@@ -51,7 +51,7 @@ node scripts/install.mjs \
 
 > 如需在离线环境测试安装器，可附加 `--no-npm` 跳过 npm 下载与补丁步骤。
 
-升级到 v0.1.2 时，先等正在运行的请求和取件结束，再执行安装。应用补丁后必须重启该运行时的桥接 `hold` 进程。上游版本仍为 0.10.0，已有 `hold` 会继续运行旧代码。停止该运行时的 `hold` 后，下次 `ask` 会启动新版。保留原隔离 Chrome 窗口、登录态和状态目录。
+升级到 v0.1.3 时，先等正在运行的请求和取件结束，再执行安装。安装后需要重启桥接 `hold` 进程以加载新版 Gemini 上传和恢复逻辑。停止该运行时的 `hold` 后，下次 `ask` 会启动新版。保留原隔离 Chrome 窗口、登录态和状态目录。
 
 ---
 
@@ -124,6 +124,7 @@ node scripts/install.mjs \
   ```sh
   ~/.local/bin/web-ai-relay media reset --json
   ```
+- 同一命令也会清理当前端点已占用补发名额且确定未触发发送的记录。可能已发送、已确认发送或已有会话证据的记录继续用于核验。
 
 ### Q5：网页改版导致找不到输入框/下载按钮
 - 运行只读探针查看实际 DOM 命中情况：
@@ -135,6 +136,8 @@ node scripts/install.mjs \
 ### Q6：提问超时或疑似一直转圈
 
 先执行 `web-ai-relay media check --json`。`REPLIED` 可取本轮回复，`STILL_GENERATING` 可只读复查。收到 `RELAY_SUBMISSION_UNVERIFIED` 时保留现场，只读核验。收到 `RELAY_UPLOAD_INCOMPLETE` 或 `RELAY_DRAFT_PRESENT` 时保留输入框内的文字与附件。
+
+每份附件最多等待 30 秒就绪。补发在发送前失败时，若确认会话未变且输入框没有残留，补发名额可以恢复。
 
 `RELOAD_REQUIRED` 且无草稿时才加 `--reload` 复查。只有 `safeToResend: true` 才用原命令补发一次。只有明确建议 `submit_existing_draft` 才用同一个名额提交完整草稿。
 

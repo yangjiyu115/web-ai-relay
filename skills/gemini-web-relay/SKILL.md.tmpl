@@ -3,7 +3,7 @@ name: gemini-web-relay
 description: 在支持 Skill 的本地 Agent 对话（如 Orca / Claude Code / Codex / Antigravity 等 CLI/IDE）中，按用户明确请求将问题转给已登录的独立网页 Gemini（包括指定模型与思维度、新开或续聊、查看指定会话、附明确授权的非涉密文件，以及图片/Word文档/视频官方下载），并忠实传回网页回复。不要将它用于普通本地推理或自动批量委派。
 ---
 
-# Gemini 网页转问（web-ai-relay v0.1.2）
+# Gemini 网页转问（web-ai-relay v0.1.3）
 
 用户明确请求转问网页 Gemini（含「帮我问下网页 Gemini」「新开…」「继续…」「切成…」「找到 xx 对话…」或带图/附件处理）时，调用本机隔离 CLI `{{BRIDGE_BIN}}`，不切换当前外层 Agent 模型，不调用其他网页 provider。
 
