@@ -8,7 +8,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import {
-  absenceProof, baselineFields, boundIndex, checkPage, conversationId, draftMatches, freshId, matchesPrompt,
+  absenceProof, baselineFields, boundIndex, checkPage, conversationId, draftMatches, freshId, matchesPrompt, needsLegacyAnchor,
   promptHash, readGeminiDOM, submissionUnverified, urlGate,
 } from './gemini-recovery.mjs';
 
@@ -511,7 +511,7 @@ async function guardGeminiAsk(request, deps = {}) {
       await requireIdle(deps.hold || holdStatus, o.hold);
       browser = await (deps.connect || defaultConnect)(o.cdp, SNAPSHOT_TIMEOUT_MS);
       const { page } = await selectPage(browser, o, {}, true);
-      const s = await snapshot(page);
+      const s = await snapshot(page, { legacyAnchor: needsLegacyAnchor(attempt) });
       url = s.url;
       const a = await observeConversation(o, attempt, s);
       const index = s.gate ? -2 : boundIndex(a, s);
@@ -543,7 +543,7 @@ async function recordGeminiBaseline(page, attemptId) {
   try {
     const a = (await readAttempts(o)).attempts.find(r => r.attemptId === attemptId && r.cdp === o.cdp);
     if (!a) fail('ATTEMPT_CHANGED');
-    const s = await snapshot(page, { baseline: true }).catch(() => null);
+    const s = await snapshot(page, { baseline: true, legacyAnchor: needsLegacyAnchor(a) }).catch(() => null);
     url = s?.url || url;
     if (a.resendCount > 0) {
       const updated = s ? await observeConversation(o, a, s) : a;
@@ -1175,7 +1175,8 @@ async function execute(o, deps = {}) {
         result.idleSeconds = Number.isFinite(last?.ts) ? Math.max(0, Math.floor((Date.now() - last.ts) / 1000)) : null;
         const idleReload = o.reloadIfIdle !== null && (result.idleSeconds === null || result.idleSeconds >= o.reloadIfIdle);
         const checked = await checkPage(page, { ...o, idleReload }, result, {
-          attempt, read: snapshot, save: (a, patch) => updateAttempt(o, a, patch),
+          attempt, read: p => snapshot(p, { legacyAnchor: needsLegacyAnchor(attempt) }),
+          save: (a, patch) => updateAttempt(o, a, patch),
           beforeNavigate: () => requireIdle(hold, o.hold),
           wait: deps.sleep || sleep, now: deps.now || Date.now,
           hydrateMs: deps.hydrateMs, stableMs: deps.stableMs, pollMs: deps.pollIntervalMs,

@@ -80,6 +80,37 @@ function readGeminiDOM(s) {
     };
   };
   const boundReplies = [];
+  const excludedUserContent = [
+    '.cdk-visually-hidden', '.screen-reader-user-query-label', '[hidden]', '[aria-hidden="true"]',
+    'button', '[role="button"]', 'mat-icon', 'svg', 'script', 'style',
+    'attachment-card', 'uploaded-file', 'uploaded-file-preview', 'file-preview', '[data-attachment]',
+    '.attachment-card', '.attachment-chip', '.uploaded-file', '.file-preview', '.image-preview',
+    '[data-test-id*="attachment" i]', '[data-test-id*="file-preview" i]',
+  ].join(', ');
+  const structuredText = root => {
+    const parts = [];
+    const separateBlock = () => {
+      if (parts.length && !parts.at(-1).endsWith('\n')) parts.push('\n');
+    };
+    const visit = node => {
+      if (node.nodeType === 3) {
+        if (node.nodeValue) parts.push(node.nodeValue);
+        return;
+      }
+      if (node.nodeType !== 1 || node.matches(excludedUserContent)) return;
+      if (node.tagName === 'BR') {
+        parts.push('\n');
+        return;
+      }
+      const block = /^(?:DIV|P|LI|PRE|BLOCKQUOTE|H[1-6])$/.test(node.tagName);
+      if (block) separateBlock();
+      for (const child of node.childNodes) visit(child);
+      if (block) separateBlock();
+    };
+    visit(root);
+    return parts.join('').trim();
+  };
+  const oldUserText = e => text(e).flatMap(t => [t.replace(/^(?:You said|你说|你說)(?:[：:]|\s)*/i, '').trim(), t]);
   let modelIndex = 0;
   const turns = users.map((user, index) => {
     const next = users[index + 1];
@@ -89,11 +120,16 @@ function readGeminiDOM(s) {
       modelIndex++;
     }
     boundReplies.push(model);
-    const userText = e => text(e).flatMap(t => [t.replace(/^(?:You said|你说|你說)(?:[：:]|\s)*/i, '').trim(), t]);
     const query = user.querySelector('.query-text, [data-test-id="user-query-text"]');
+    const body = query || user;
+    const lines = [...body.querySelectorAll('.query-text-line')].filter(e =>
+      !e.closest(excludedUserContent) && !e.parentElement?.closest('.query-text-line'));
+    const userText = lines.length ? lines.map(structuredText).join('\n').trim() : structuredText(body);
     return {
       key: user.getAttribute('data-message-id') || user.getAttribute('data-turn-id') || null,
-      texts: [...new Set([...(query ? userText(query) : []), ...userText(user)].filter(Boolean))],
+      texts: userText ? [userText] : [],
+      // Preserve the old first candidate solely for matching a stored anchor.
+      ...(s.legacyAnchor ? { legacyText: [...(query ? oldUserText(query) : []), ...oldUserText(user)].find(Boolean) } : {}),
       reply: replyData(model),
     };
   });
@@ -148,6 +184,7 @@ function baselineFields(s, isNew) {
     preConversationId: conversationId(s.url),
     prevLastUserText: s.turns.at(-1)?.texts[0] || null,
     prevLastUserKey: s.turns.at(-1)?.key || null,
+    baselineTextVersion: 1,
     sidebarBaseline: sidebar(s).slice(0, 5),
     sidebarKnownIds: sidebar(s),
     sidebarWasEmpty: s.emptyHistory && sidebar(s).length === 0,
@@ -163,10 +200,12 @@ const sidebarReady = (a, s) => !s.historyDisabled && (a.sidebarBaseline.length
 const sameConversation = (a, s) => a.preConversationId
   ? a.preConversationId === conversationId(s.url)
   : a.preUrl === s.url;
+const needsLegacyAnchor = a => !!a?.baselineCaptured && !a.isNew && a.baselineTextVersion === undefined;
 
 function anchorIndex(a, s) {
   if (!a.prevLastUserText || !sameConversation(a, s)) return -1;
-  const sameText = t => matchesPrompt(a.prevLastUserText, t.texts);
+  const sameText = t => matchesPrompt(a.prevLastUserText, t.texts) ||
+    (needsLegacyAnchor(a) && t.legacyText && space(a.prevLastUserText) === space(t.legacyText));
   const byKey = a.prevLastUserKey ? s.turns.findIndex(t => t.key === a.prevLastUserKey && sameText(t)) : -1;
   if (byKey >= 0) return byKey;
   const index = s.turns.findIndex(sameText);
@@ -520,6 +559,6 @@ async function checkPage(page, o, result, {
 
 export {
   APP, MAX_RELOADS, STAGNANT_FOR_RELOAD, NO_MEDIA, absenceProof, anchorIndex, bareApp, baselineFields, boundIndex,
-  checkPage, conversationId, draftMatches, freshId, matchesPrompt, newSidebarIds, progress, promptHash, readGeminiDOM, sidebar,
+  checkPage, conversationId, draftMatches, freshId, matchesPrompt, needsLegacyAnchor, newSidebarIds, progress, promptHash, readGeminiDOM, sidebar,
   sidebarReady, submissionUnverified, urlGate,
 };

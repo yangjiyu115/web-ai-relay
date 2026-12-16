@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
 import vm from 'node:vm';
 import { execute, guardGeminiAsk, options, recordGeminiBaseline } from '../providers/gemini/gemini-media.mjs';
-import { APP, MAX_RELOADS, matchesPrompt, readGeminiDOM } from '../providers/gemini/gemini-recovery.mjs';
+import { APP, MAX_RELOADS, anchorIndex, boundIndex, matchesPrompt, readGeminiDOM } from '../providers/gemini/gemini-recovery.mjs';
 
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'web-ai-relay-recovery-'));
 after(() => fs.rm(temp, { recursive: true, force: true }));
@@ -273,40 +273,96 @@ test('a hydrated follow-up drop is safe only after an explicit reload and the st
   assert.equal((await r.stored(id)).prevLastUserText, priorText);
 });
 
-test('real DOM observation reads both text fields, strips labels and binds replies to their user turns', () => {
-  const nodes = [];
-  const node = (innerText, textContent, children = {}) => {
-    const order = nodes.length;
-    const e = {
-      innerText, textContent, order,
-      getClientRects: () => [{}], getAttribute: () => null, closest: () => null,
-      querySelector: selector => children[selector] || null, querySelectorAll: () => [],
-      compareDocumentPosition: other => other.order > order ? 4 : 2,
-    };
-    nodes.push(e);
-    return e;
+function element(tag, selectors = [], children = [], fields = {}) {
+  const node = {
+    nodeType: 1, tagName: tag.toUpperCase(), getClientRects: () => [{}], getAttribute: () => null,
+    childNodes: children.map(child => typeof child === 'string'
+      ? { nodeType: 3, nodeValue: child, textContent: child } : child),
+    matches(selector = '') { return selector.split(',').some(part => [tag, ...selectors].includes(part.trim())); },
+    closest(selector) { return this.matches(selector) ? this : this.parentElement?.closest(selector) || null; },
+    querySelectorAll(selector) {
+      return this.childNodes.filter(child => child.nodeType === 1).flatMap(child => [
+        ...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector),
+      ]);
+    },
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
+    get textContent() { return this.childNodes.map(child => child.textContent).join(''); },
+    get innerText() { return this.textContent; },
+    compareDocumentPosition(other) { return other.order > this.order ? 4 : 2; },
   };
-  const first = node('You said\nPrevious question', 'You saidPrevious question');
-  const oldReply = node('Previous text', 'Previous text', { 'generated-image, .generated-image, [data-media-kind="image"]': {} });
-  const second = node('', '你说：ＡＢＣ？“例句”');
-  const third = node('You said: Later question', 'You saidLater question');
-  const laterReply = node('Gemini said\nLater answer', 'Gemini saidLater answer');
-  const snapshot = vm.runInNewContext(`(${readGeminiDOM.toString()})(selectors)`, {
-    selectors: { user: 'user', assistant: 'assistant', editor: 'editor' },
+  Object.defineProperties(node, Object.getOwnPropertyDescriptors(fields));
+  node.childNodes.forEach(child => { child.parentElement = node; });
+  return node;
+}
+
+const readerLabel = text => element('h5', ['.cdk-visually-hidden', '.screen-reader-user-query-label'], [text]);
+const line = (...children) => element('p', ['.query-text-line'], children);
+const query = (...children) => element('div', ['.query-text'], children);
+const userTurn = (...children) => element('user-query', [], children);
+const assistantTurn = (...children) => element('model-response', [], children);
+
+function readHistory(nodes, options = {}, url = priorUrl) {
+  nodes.forEach((node, index) => { node.order = index; });
+  return vm.runInNewContext(`(${readGeminiDOM.toString()})(selectors)`, {
+    selectors: { user: 'user-query', assistant: 'model-response', editor: 'editor', ...options },
     document: {
       body: { innerText: '' }, readyState: 'complete',
-      querySelectorAll: selector => ({ user: [first, second, third], assistant: [oldReply, laterReply] })[selector] || [],
+      querySelectorAll: selector => nodes.filter(node => node.matches(selector)),
     },
     Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
     getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
-    location: new URL(priorUrl),
+    location: new URL(url),
   });
+}
+
+test('real DOM observation reads offscreen paragraphs and binds replies to their user turns', () => {
+  const first = userTurn(query(readerLabel('You said Previous question'), line('Previous question')));
+  const oldReply = assistantTurn('Previous text', element('generated-image'));
+  const offscreen = element('p', ['.query-text-line'], ['ＡＢＣ？“例句”'], { innerText: '' });
+  const second = userTurn(query(readerLabel('你说：ＡＢＣ？“例句”'), offscreen));
+  const third = userTurn(query(readerLabel('You said: Later question'), line('Later question')));
+  const laterReply = assistantTurn('Gemini said\nLater answer');
+  const snapshot = readHistory([first, oldReply, second, third, laterReply]);
   assert.equal(snapshot.turns[0].texts[0], 'Previous question');
   assert.equal(snapshot.turns[0].reply.hasMedia.image, true);
   assert.equal(snapshot.turns[1].texts[0], 'ＡＢＣ？“例句”');
   assert.equal(matchesPrompt('ABC? 例句', snapshot.turns[1].texts), true);
   assert.equal(snapshot.turns[1].reply, null);
   assert.equal(snapshot.turns[2].reply.replyText, 'Later answer');
+});
+
+test('current text contains all ordered query lines and preserves real repetition without the clipped label', () => {
+  const repeated = '正文'.repeat(65);
+  const content = query(readerLabel('You said ' + repeated.slice(0, 100) + '…'), line(repeated), line(repeated),
+    line('Line break', element('br'), 'kept'));
+  const snapshot = readHistory([userTurn(content, element('attachment-card', [], ['fixture.jpg']), element('button', [], ['Edit']))]);
+  const texts = [...snapshot.turns[0].texts];
+  assert.deepEqual(texts, [`${repeated}\n${repeated}\nLine break\nkept`]);
+  assert.equal(matchesPrompt(repeated, texts), false);
+});
+
+test('fallback separates author text from controls and keeps a literal introductory phrase', () => {
+  const fallback = userTurn(readerLabel('你说：读屏副本'), element('div', [], ['你说原作者是谁']),
+    element('button', [], ['Edit']), element('attachment-card', [], ['fixture.jpg']));
+  const snapshot = readHistory([fallback]);
+  assert.deepEqual([...snapshot.turns[0].texts], ['你说原作者是谁']);
+});
+
+test('legacy doubled text is accepted only for a unique earlier anchor in the same conversation', () => {
+  const old = userTurn(query(readerLabel('You said ' + priorText + '\n\n'), line(priorText)));
+  const newer = userTurn(query(readerLabel('You said ' + prompt + '\n\n'), line(prompt)));
+  const reply = assistantTurn('Answered this request');
+  const attempt = {
+    prompt, baselineCaptured: true, isNew: false, preUrl: priorUrl, prevLastUserText: `${priorText}\n\n${priorText}`,
+  };
+  const snapshot = readHistory([old, newer, reply], { legacyAnchor: true });
+  assert.equal(anchorIndex(attempt, snapshot), 0);
+  assert.equal(boundIndex(attempt, snapshot), 1);
+  assert.equal(boundIndex(attempt, { ...snapshot, url: laterUrl }), -2);
+  assert.equal(boundIndex({ ...attempt, prompt: `${prompt}\n\n${prompt}` }, snapshot), -2);
+  const repeated = readHistory([old, userTurn(query(readerLabel('You said ' + priorText + '\n\n'), line(priorText))), newer, reply],
+    { legacyAnchor: true });
+  assert.equal(anchorIndex(attempt, repeated), -1);
 });
 
 test('real composer submission validates the attachment snapshot and clicks the existing send control once', () => {
