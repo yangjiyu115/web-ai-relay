@@ -1,0 +1,49 @@
+--- a/dist/reply-listener-BUDa3EYt.mjs
++++ b/dist/reply-listener-BUDa3EYt.mjs
+@@ -1596,10 +1596,10 @@
+ 			href: new URL(href, this.address.origin).toString()
+ 		};
+ 	}
+-	async sendPrompt(page, prompt) {
++	async sendPrompt(page, prompt, beforeSubmit) {
+ 		const sendPrompt = this.composer.sendPrompt;
+ 		if (sendPrompt != null) {
+-			await sendPrompt(page, prompt);
++			await sendPrompt(page, prompt, beforeSubmit);
+ 			return;
+ 		}
+ 		const fillSelectors = this.composer.fillSelectors;
+@@ -8660,7 +8660,7 @@
+ 		// Gemini renders its send control after the editor input event. Wait for the
+ 		// observed composer-local control, then press Enter exactly once in the
+ 		// filled editor. Never click and never retry an uncertain submission.
+-		sendPrompt: async function sendGeminiPrompt(page, prompt) {
++		sendPrompt: async function sendGeminiPrompt(page, prompt, beforeSubmit) {
+ 			const fillSelectors = ["[aria-label=\"Enter a prompt for Gemini\"]", "[aria-label=\"为 Gemini 输入提示\"]", "div.ql-editor"];
+ 			const readySelector = "gem-icon-button.send-button.has-input button:not([disabled]):not([aria-disabled=\"true\"])";
+ 			const checkReady = async () => await page.evaluate((selector) => {
+@@ -8682,6 +8682,7 @@
+ 				if (state === "ready") {
+ 					if (readySince === 0) readySince = Date.now();
+ 					if (Date.now() - readySince >= 200) {
++						if (beforeSubmit) await beforeSubmit();
+ 						await page.pressEnter();
+ 						return;
+ 					}
+@@ -9940,11 +9941,13 @@
+ 		(!geminiModel || mode.split(" ")[0] === geminiModel) &&
+ 		(!geminiReasoning || mode.endsWith(" " + geminiReasoning)),
+ 		"Could not confirm Gemini model and Thinking level before sending. No prompt sent.") : undefined;
++	let beforeSubmit;
+ 	if (isGemini && relayAttemptId) {
+-		const { recordGeminiBaseline } = await import("../../../providers/gemini/gemini-media.mjs");
++		const { recordGeminiBaseline, claimGeminiSubmission } = await import("../../../providers/gemini/gemini-media.mjs");
+ 		await recordGeminiBaseline(page, relayAttemptId);
+-	}
+-	await askServices.provider.sendPrompt(page, askRequest.prompt);
++		beforeSubmit = () => claimGeminiSubmission(page, relayAttemptId);
++	}
++	await askServices.provider.sendPrompt(page, askRequest.prompt, beforeSubmit);
+ 	var timeoutMs = 3e5;
+ 	if (askRequest.timeoutMs != null) timeoutMs = askRequest.timeoutMs;
+ 	let reply = "";

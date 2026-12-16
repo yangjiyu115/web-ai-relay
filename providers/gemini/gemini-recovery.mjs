@@ -168,7 +168,10 @@ function anchorIndex(a, s) {
   if (!a.prevLastUserText || !sameConversation(a, s)) return -1;
   const sameText = t => matchesPrompt(a.prevLastUserText, t.texts);
   const byKey = a.prevLastUserKey ? s.turns.findIndex(t => t.key === a.prevLastUserKey && sameText(t)) : -1;
-  return byKey >= 0 ? byKey : s.turns.findLastIndex(sameText);
+  if (byKey >= 0) return byKey;
+  const index = s.turns.findIndex(sameText);
+  if (index < 0 || index !== s.turns.findLastIndex(sameText)) return -1;
+  return a.prevLastUserKey && s.turns[index].key ? -1 : index;
 }
 
 function boundIndex(a, s, expected, candidateId) {
@@ -191,10 +194,13 @@ function boundIndex(a, s, expected, candidateId) {
   return match >= 0 ? match : -2;
 }
 
+// Unversioned attempts predate the gesture latch. Their dispatch status is unknown.
+const submissionUnverified = a => !!a && a.submissionMayHaveOccurred !== false;
+
 // This proof is also used by the ask guard. Its inputs exclude reply text and
 // sidebar ordering, which can change without changing the absence evidence.
 function absenceProof(a, s, { draft = false } = {}) {
-  if (!a.baselineCaptured || a.serverConfirmed || s.gate || s.generating || !s.editorReady || s.historyDisabled) return null;
+  if (!a.baselineCaptured || a.serverConfirmed || submissionUnverified(a) || s.gate || s.generating || !s.editorReady || s.historyDisabled) return null;
   if (!draft && (s.drafts.length || s.hasDraftAttachment || s.pendingUpload)) return null;
   if (a.isNew) {
     if (a.observedConversationId || !bareApp(s.url) || s.turns.length || !sidebarReady(a, s) || newSidebarIds(a, s).length) return null;
@@ -202,7 +208,8 @@ function absenceProof(a, s, { draft = false } = {}) {
   }
   const anchor = anchorIndex(a, s);
   if (anchor < 0 || anchor !== s.turns.length - 1) return null;
-  if (!a.prevLastUserKey && matchesPrompt(a.prompt, [a.prevLastUserText])) return null;
+  if ((!a.prevLastUserKey || s.turns[anchor].key !== a.prevLastUserKey) &&
+      matchesPrompt(a.prompt, s.turns[anchor].texts)) return null;
   return JSON.stringify(['followup', a.preConversationId || a.preUrl, a.prevLastUserText]);
 }
 
@@ -460,6 +467,8 @@ async function checkPage(page, o, result, {
   } else if (canSubmitDraft) {
     state = 'PROMPT_MISSING';
     reason = 'UNSENT_DRAFT_IN_COMPOSER';
+  } else if (!promptFound && !attempt?.serverConfirmed && submissionUnverified(attempt) && !wrongConversation(s)) {
+    reason = 'SUBMISSION_UNVERIFIED';
   } else if (hasDraft(s) && !promptFound) reason = 'UNVERIFIED_DRAFT_IN_COMPOSER';
   else if (promptFound) {
     state = 'STILL_GENERATING';
@@ -487,6 +496,11 @@ async function checkPage(page, o, result, {
     ...(confirmed ? { serverConfirmed: true, observedTurnKey: turn.key } : {}),
     ...change,
   });
+  // A gesture claim can race with a read-only check without changing resendCount.
+  if (state === 'PROMPT_MISSING' && submissionUnverified(attempt)) {
+    state = 'UNCERTAIN';
+    reason = 'SUBMISSION_UNVERIFIED';
+  }
   const safeToResend = state === 'PROMPT_MISSING' && !!dropVerified && attempt?.resendCount === 0 && !attempt.serverConfirmed;
   return {
     ...result, ok: true, code: 'CHECK_OK', state, reason, generating: s.generating,
@@ -507,5 +521,5 @@ async function checkPage(page, o, result, {
 export {
   APP, MAX_RELOADS, STAGNANT_FOR_RELOAD, NO_MEDIA, absenceProof, anchorIndex, bareApp, baselineFields, boundIndex,
   checkPage, conversationId, draftMatches, freshId, matchesPrompt, newSidebarIds, progress, promptHash, readGeminiDOM, sidebar,
-  sidebarReady, urlGate,
+  sidebarReady, submissionUnverified, urlGate,
 };
