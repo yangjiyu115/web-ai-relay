@@ -8,7 +8,8 @@ import { randomUUID, createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import {
-  absenceProof, baselineFields, boundIndex, checkPage, conversationId, draftMatches, freshId, matchesPrompt, needsLegacyAnchor,
+  absenceProof, attachmentHash, attachmentsMatch, baselineFields, boundIndex, checkPage, conversationId, draftMatches,
+  freshId, matchesPrompt, needsLegacyAnchor,
   promptHash, readGeminiDOM, submissionUnverified, urlGate,
 } from './gemini-recovery.mjs';
 
@@ -18,6 +19,7 @@ const DEFAULT_REGEX = '^https://gemini\\.google\\.com/app(?:[/?#]|$)';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RETRY_WINDOW_MS = 30 * 60 * 1000;
 const SNAPSHOT_TIMEOUT_MS = 2000;
+const UPLOAD_TIMEOUT_MS = 15000;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const run = (cmd, args, timeout = 20000) =>
   execFileSync(cmd, args, { encoding: 'utf8', timeout, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -113,6 +115,7 @@ const OBSERVATION = Object.freeze({
   editor: 'rich-textarea .ql-editor, [role="textbox"][contenteditable="true"], div.ql-editor[contenteditable="true"], textarea',
   composer: 'input-container, .input-area-container, .input-area, .text-input-field, rich-textarea, [data-test-id="composer"], [data-test-id="input-container"]',
   draftAttachment: 'uploaded-file, uploaded-file-preview, file-preview, file-preview-container, .uploaded-file, .file-preview, .image-preview, .attachment-chip, [data-test-id*="attachment-preview"], [data-test-id*="file-preview"], [data-test-id="uploaded-file"], button[aria-label^="Remove file" i], button[aria-label^="Remove attachment" i], button[aria-label^="Remove image" i], button[aria-label^="移除文件"], button[aria-label^="移除附件"], button[aria-label^="移除图片"]',
+  attachmentItem: 'uploaded-file, uploaded-file-preview, file-preview, .uploaded-file, .file-preview, .image-preview, .attachment-chip, [data-test-id*="attachment-preview"]:not([data-test-id$="container"]), [data-test-id*="file-preview"]:not([data-test-id$="container"]), [data-test-id="uploaded-file"]',
   uploadProgress: 'upload-spinner, [role="progressbar"], uploaded-file[aria-busy="true"], [data-uploading="true"]',
   sendButton: 'gem-icon-button.send-button.has-input button:not([disabled]):not([aria-disabled="true"])',
   historyDisabled: '[data-history-disabled="true"], [data-test-id="history-disabled"], [data-test-id="temporary-chat-indicator"]',
@@ -344,6 +347,7 @@ async function editAttempts(o, edit) {
 
 const recentAttempt = a => Date.now() - (a.resendAt || a.ts) <= RETRY_WINDOW_MS;
 const attemptFor = (o, a) => a.cdp === o.cdp && recentAttempt(a);
+const historyHash = s => createHash('sha256').update(s.historyKey).digest('hex');
 
 async function selectAttempt(o, currentUrl) {
   const data = await readAttempts(o);
@@ -493,6 +497,8 @@ async function guardGeminiAsk(request, deps = {}) {
         preUrl: null, preConversationId: null, prevLastUserText: null, sidebarBaseline: [],
         baselineCaptured: false, observedConversationId: null, serverConfirmed: false, resendCount: 0,
         submissionMayHaveOccurred: false,
+        expectedAttachments: target?.tools?.filePaths?.length || 0,
+        attachmentIntent: attachmentHash(target?.tools?.filePaths || []),
         lastProgressHash: null, stagnantChecks: 0, reloadCount: 0, reloadedAfterSend: false, dropVerified: null,
       };
       data.attempts.push(a);
@@ -533,30 +539,136 @@ async function guardGeminiAsk(request, deps = {}) {
   } catch (e) { throw guardError(e, url); }
 }
 
-// Run against the exact page the hold already selected. Snapshot failures for
-// a first send leave a reservation but no baseline, so verification fails
-// closed without changing the upstream send behavior.
+const hasComposerDraft = s => !!s.drafts?.length || s.hasDraftAttachment || s.pendingUpload;
+
+async function geminiDraftPresent(page) {
+  const o = options(['check']);
+  if (!o.allowed.test(page.url())) return false;
+  const s = await snapshot(page, { baseline: true }).catch(() => null);
+  if (s?.gate) throw guardError(err(s.gate), s.url);
+  return !s || !!hasComposerDraft(s);
+}
+
+async function readAskPage(page, o, attempt) {
+  const s = await snapshot(page, { baseline: true, legacyAnchor: needsLegacyAnchor(attempt) }).catch(() => null);
+  if (s?.gate) fail(s.gate);
+  if (!s?.editorReady || !o.allowed.test(s.url) || s.generating) fail('PRE_SEND_UNVERIFIED');
+  return s;
+}
+
+async function loadAskAttempt(o, attemptId) {
+  const a = (await readAttempts(o)).attempts.find(r => r.attemptId === attemptId && attemptFor(o, r));
+  canDispatch(a);
+  if (a.isNew && a.observedConversationId) fail('OBSERVED_CONVERSATION_EXISTS');
+  if (submissionUnverified(a)) fail('SUBMISSION_UNVERIFIED');
+  return a;
+}
+
+// Capture history on the selected page before any tool or upload mutates it.
 async function recordGeminiBaseline(page, attemptId) {
-  const cfg = getConfig();
-  const o = options(['check', `--cdp-url=${cfg.defaultCdp}`]);
-  let url = page.url();
+  const o = options(['check']);
   try {
-    const a = (await readAttempts(o)).attempts.find(r => r.attemptId === attemptId && r.cdp === o.cdp);
-    if (!a) fail('ATTEMPT_CHANGED');
-    const s = await snapshot(page, { baseline: true, legacyAnchor: needsLegacyAnchor(a) }).catch(() => null);
-    url = s?.url || url;
+    const a = await loadAskAttempt(o, attemptId);
+    const s = await readAskPage(page, o, a);
+    if (hasComposerDraft(s)) fail('DRAFT_PRESENT');
+    let baseline = {};
     if (a.resendCount > 0) {
-      const updated = s ? await observeConversation(o, a, s) : a;
-      if (updated.serverConfirmed) fail('ALREADY_SERVER_CONFIRMED');
+      const updated = await observeConversation(o, a, s);
       if (updated.observedConversationId) fail('OBSERVED_CONVERSATION_EXISTS');
-      if (s?.gate) fail(s.gate);
-      if (!s || s.drafts.length || absenceProof(updated, s, { draft: true }) !== updated.resendProof) fail('RESEND_NOT_VERIFIED');
+      if (absenceProof(updated, s) !== updated.resendProof) fail('RESEND_NOT_VERIFIED');
     } else {
-      const baseline = s?.editorReady && !s.gate && o.allowed.test(s.url) ? baselineFields(s, a.isNew) : {};
-      await updateAttempt(o, a, baseline, true);
+      baseline = baselineFields(s, a.isNew);
     }
-    await atomicJSON(path.join(o.state, 'last-used.json'), { ts: Date.now(), url }).catch(() => {});
-  } catch (e) { throw guardError(e, url); }
+    await updateAttempt(o, a, { ...baseline, preparedHistoryHash: historyHash(s), attachmentBatchHash: null }, true);
+    await atomicJSON(path.join(o.state, 'last-used.json'), { ts: Date.now(), url: s.url }).catch(() => {});
+  } catch (e) { throw guardError(e, page.url()); }
+}
+
+async function preparedAskPage(page, o, a) {
+  const s = await readAskPage(page, o, a);
+  if (a.resendCount > 0) {
+    const updated = await observeConversation(o, a, s);
+    if (updated.observedConversationId) fail('OBSERVED_CONVERSATION_EXISTS');
+    if (absenceProof(updated, s, { draft: true }) !== updated.resendProof) fail('RESEND_NOT_VERIFIED');
+  }
+  if (!a.baselineCaptured || a.preparedHistoryHash !== historyHash(s)) fail('PRE_SEND_UNVERIFIED');
+  return s;
+}
+
+async function verifyGeminiPreSend(page, attemptId, { filled = false } = {}) {
+  const o = options(['check']);
+  try {
+    const a = await loadAskAttempt(o, attemptId);
+    const s = await preparedAskPage(page, o, a);
+    if (filled ? !s.drafts.some(text => promptHash(text) === a.promptHash) : s.drafts.length > 0) fail('DRAFT_PRESENT');
+    if (!attachmentsMatch(a, s)) fail(a.expectedAttachments ? 'UPLOAD_INCOMPLETE' : 'DRAFT_PRESENT');
+    return s;
+  } catch (e) { throw guardError(e, page.url()); }
+}
+
+async function uploadGeminiAttachments(page, attemptId, files, menu, { now = Date.now, sleep: wait = sleep } = {}) {
+  const o = options(['check']);
+  try {
+    const a = await loadAskAttempt(o, attemptId);
+    if (!files.length || files.length !== a.expectedAttachments || attachmentHash(files) !== a.attachmentIntent) {
+      fail('UPLOAD_INCOMPLETE');
+    }
+    await Promise.all(files.map(file => fs.access(file))).catch(() => fail('UPLOAD_INCOMPLETE'));
+    const initial = await preparedAskPage(page, o, a);
+    if (hasComposerDraft(initial)) fail('DRAFT_PRESENT');
+    let previous = [];
+    let ownMenu = false;
+    const read = async () => {
+      const s = await preparedAskPage(page, o, a);
+      if (s.drafts.length) fail('DRAFT_PRESENT');
+      return s;
+    };
+    try {
+      const batchDeadline = now() + UPLOAD_TIMEOUT_MS * files.length;
+      for (const file of files) {
+        const deadline = Math.min(batchDeadline, now() + UPLOAD_TIMEOUT_MS);
+        if (await page.count(menu.selector) === 0 && !await menu.isOpen()) {
+          if (!await menu.toggle()) fail('UPLOAD_INCOMPLETE');
+          ownMenu = true;
+        }
+        while (now() < deadline && await page.count(menu.selector) === 0) {
+          await read();
+          await wait(Math.min(200, Math.max(0, deadline - now())));
+        }
+        const before = await read();
+        if (before.pendingUpload || attachmentHash(before.attachmentKeys) !== attachmentHash(previous) ||
+            (!previous.length && before.hasDraftAttachment)) fail('UPLOAD_INCOMPLETE');
+        const remaining = deadline - now();
+        if (remaining <= 0 || await page.count(menu.selector) !== 1 ||
+            !await page.setInputFiles(menu.selector, [file], remaining).catch(() => false)) fail('UPLOAD_INCOMPLETE');
+        let observed;
+        while (now() < deadline) {
+          const s = await read();
+          const keys = s.attachmentKeys;
+          if (!s.pendingUpload && keys.length === previous.length + 1 &&
+              new Set(keys).size === keys.length && previous.every(key => keys.includes(key))) {
+            observed = keys;
+            break;
+          }
+          await wait(Math.min(200, Math.max(0, deadline - now())));
+        }
+        if (!observed) fail('UPLOAD_INCOMPLETE');
+        previous = observed;
+      }
+    } finally {
+      if (ownMenu && page.url() === initial.url) {
+        // Preserve the original failure and draft if the menu changed meanwhile.
+        const live = await snapshot(page, { baseline: true }).catch(() => null);
+        if (live && !live.gate && live.url === initial.url) {
+          await menu.isOpen().then(open => open && menu.toggle()).catch(() => {});
+        }
+      }
+    }
+    const final = await read();
+    const batchHash = attachmentHash(previous);
+    if (final.pendingUpload || attachmentHash(final.attachmentKeys) !== batchHash) fail('UPLOAD_INCOMPLETE');
+    await updateAttempt(o, a, { attachmentBatchHash: batchHash });
+  } catch (e) { throw guardError(e, page.url()); }
 }
 
 async function submitDraft(page, o, result, attempt, deps) {
@@ -1372,7 +1484,10 @@ async function main(argv) {
   return result.ok ? 0 : 3;
 }
 
-export { options, execute, DownloadWindow, trackPageFrames, validate, holdStatus, cleanupStage, SELECTORS, getConfig, loadChromium, main, guardGeminiAsk, recordGeminiBaseline, claimGeminiSubmission };
+export {
+  options, execute, DownloadWindow, trackPageFrames, validate, holdStatus, cleanupStage, SELECTORS, getConfig, loadChromium, main,
+  guardGeminiAsk, recordGeminiBaseline, claimGeminiSubmission, geminiDraftPresent, uploadGeminiAttachments, verifyGeminiPreSend,
+};
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }
